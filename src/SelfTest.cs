@@ -190,6 +190,8 @@ namespace NiHubNative
                     top5.ByMemory = true;
                     bool memOk = top5.RenderedRowCount == 5;
                     top5.ByMemory = false;
+                    Thread.Sleep(260);
+                    top5.Refresh();
                     topFiveOk = memOk && top5.RenderedRowCount == 5;
                 }
 

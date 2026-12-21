@@ -10,6 +10,11 @@ Copy-Item "$PSScriptRoot\assets\hub.ico" "$out\hub.ico" -Force
 if (Test-Path "$PSScriptRoot\assets\hub.png") {
     Copy-Item "$PSScriptRoot\assets\hub.png" "$out\hub.png" -Force
 }
+if (Test-Path "$PSScriptRoot\assets\gadgets") {
+    $dstGadgets = Join-Path $out 'assets\gadgets'
+    if (!(Test-Path $dstGadgets)) { New-Item -ItemType Directory -Force -Path $dstGadgets | Out-Null }
+    Copy-Item "$PSScriptRoot\assets\gadgets\*" $dstGadgets -Recurse -Force
+}
 $refs = @('WindowsBase','PresentationCore','PresentationFramework') | ForEach-Object { '/reference:' + $framework + '\WPF\' + $_ + '.dll' }
 $refs += @(
     '/reference:System.dll',

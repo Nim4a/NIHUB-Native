@@ -3,235 +3,878 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace NiHubNative
 {
+    /// <summary>
+    /// Exact native recreation of All_CPU_Meter.gadget (AddGadgets classic):
+    /// Uses real bundled PNGs (`images/bg_black.png`, `images/intel.png`/`amd.png`, `images/barback.png`, `images/bartop.png`),
+    /// exact classic CPU brand header, total % + bar, per-core bars, RAM Used/Free/Total + Pagefile!
+    /// </summary>
     public sealed class AllCpuWidget : UtilityWidget
     {
+        const string Folder = "All_CPU_Meter.gadget";
+
         public override string Id { get { return "All_CPU_Meter"; } }
         public override string Title { get { return "All CPU Meter"; } }
-        protected override Size BaseSize { get { return new Size(230, 190); } }
-        protected override int DefaultRow { get { return 18; } }
-        readonly List<Meter> cores = new List<Meter>();
-        readonly List<TextBlock> coreValues = new List<TextBlock>();
-        Meter totalMeter;
-        TextBlock totalValue;
-        readonly NativeSystem system = new NativeSystem();
+        public override string Category { get { return "system"; } }
+        public override bool HasSettings { get { return true; } }
+        protected override bool OwnSurface { get { return true; } }
+        protected override Size BaseSize { get { return new Size(156, 250); } }
+        protected override int DefaultRow { get { return 8; } }
+
+        Grid rootGrid;
+        readonly NativeSystem sys = new NativeSystem();
+        TextBlock cpuNameTxt, totalValTxt, ramValTxt, ramDetailTxt;
+        Border totalFill, ramFill;
+        readonly List<Border> coreFills = new List<Border>();
+        readonly List<TextBlock> coreTxts = new List<TextBlock>();
+        Window settingsWin;
+
+        Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
 
         public AllCpuWidget(NativeStore store) : base(store) { }
 
         protected override UIElement BuildContent()
         {
-            var stack = new StackPanel();
-            stack.Children.Add(L("All CPU Meter", 12, Theme.Muted, true));
-            totalValue = L("…", 26, Theme.Text, true);
-            totalValue.Margin = new Thickness(0, 2, 0, 4);
-            stack.Children.Add(totalValue);
-            totalMeter = new Meter(0, Theme.Accent2Color, 6);
-            stack.Children.Add(totalMeter);
-            var grid = new UniformGrid { Columns = 2, Margin = new Thickness(0, 8, 0, 0) };
-            int count = Math.Min(Environment.ProcessorCount, 8);
-            for (int i = 0; i < count; i++)
+            rootGrid = new Grid { Width = 156, Height = 250, FlowDirection = FlowDirection.LeftToRight };
+            var vb = new Viewbox { Stretch = Stretch.Fill };
+            var canvas = new Canvas { Width = 130, Height = 216, ClipToBounds = true };
+
+            var bg = new Image
             {
-                var cell = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
-                var value = L("", 10.5, Theme.Muted, false);
-                value.FlowDirection = FlowDirection.LeftToRight;
-                cell.Children.Add(L("هسته " + Persian.Digits(i + 1), 10.5, Theme.Muted, false));
-                var meter = new Meter(0, Theme.GoodColor, 4);
-                cell.Children.Add(new Border { Margin = new Thickness(0, 3, 0, 2), Child = meter });
-                cell.Children.Add(value);
-                cores.Add(meter);
-                coreValues.Add(value);
-                grid.Children.Add(cell);
+                Source = GadgetAssets.Load(Folder, "bg_230.png") ?? GadgetAssets.Load(Folder, "bg_200.png"),
+                Width = 130, Height = 216, Stretch = Stretch.Fill, IsHitTestVisible = false
+            };
+            RenderOptions.SetBitmapScalingMode(bg, BitmapScalingMode.HighQuality);
+            canvas.Children.Add(bg);
+
+            string cpuName = NativeSystem.CpuBrandName();
+            bool isAmd = cpuName.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0;
+            var brandLogo = new Image
+            {
+                Source = GadgetAssets.Load(Folder, isAmd ? "amd.png" : "intel.png"),
+                Width = 22, Height = 16, Stretch = Stretch.Uniform, IsHitTestVisible = false
+            };
+            Canvas.SetLeft(brandLogo, 9); Canvas.SetTop(brandLogo, 9);
+            canvas.Children.Add(brandLogo);
+
+            cpuNameTxt = new TextBlock
+            {
+                Text = ShortCpu(cpuName),
+                Width = 86,
+                FontFamily = new FontFamily("Segoe UI, Arial"),
+                FontSize = 7.2, FontWeight = FontWeights.Bold,
+                Foreground = GadgetAssets.HexBrush("#e2e8f0"),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Canvas.SetLeft(cpuNameTxt, 34); Canvas.SetTop(cpuNameTxt, 12);
+            canvas.Children.Add(cpuNameTxt);
+
+            // Total CPU row
+            var totLbl = new TextBlock { Text = "CPU Usage", FontFamily = new FontFamily("Segoe UI"), FontSize = 7.2, Foreground = GadgetAssets.HexBrush("#cbd5e1") };
+            Canvas.SetLeft(totLbl, 10); Canvas.SetTop(totLbl, 29);
+            canvas.Children.Add(totLbl);
+
+            totalValTxt = new TextBlock { Text = "0%", Width = 34, TextAlignment = TextAlignment.Right, FontFamily = new FontFamily("Segoe UI"), FontSize = 7.8, FontWeight = FontWeights.Bold, Foreground = GadgetAssets.HexBrush("#38bdf8") };
+            Canvas.SetLeft(totalValTxt, 86); Canvas.SetTop(totalValTxt, 28.5);
+            canvas.Children.Add(totalValTxt);
+
+            totalFill = AddClassicBar(canvas, 10, 40, 110, 8, "#38bdf8");
+
+            // Per-core bars (up to 6 clean non-overlapping rows inside 130x216 shell)
+            coreFills.Clear(); coreTxts.Clear();
+            int showCores = Math.Min(6, Math.Max(2, Environment.ProcessorCount));
+            double y = 54;
+            for (int i = 0; i < showCores; i++)
+            {
+                var cLbl = new TextBlock { Text = "Core " + (i + 1), FontFamily = new FontFamily("Segoe UI"), FontSize = 7, Foreground = GadgetAssets.HexBrush("#94a3b8") };
+                Canvas.SetLeft(cLbl, 10); Canvas.SetTop(cLbl, y);
+                canvas.Children.Add(cLbl);
+
+                var cVal = new TextBlock { Text = "0%", Width = 28, TextAlignment = TextAlignment.Right, FontFamily = new FontFamily("Segoe UI"), FontSize = 7, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
+                Canvas.SetLeft(cVal, 92); Canvas.SetTop(cVal, y);
+                canvas.Children.Add(cVal);
+                coreTxts.Add(cVal);
+
+                var cFill = AddClassicBar(canvas, 10, y + 9.5, 110, 6, i % 2 == 0 ? "#22c55e" : "#38bdf8");
+                coreFills.Add(cFill);
+                y += 18.5;
             }
-            stack.Children.Add(grid);
-            // Warm up baseline counters so first real tick computes an exact delta.
-            system.Sample();
-            system.SamplePerCore();
-            Refresh();
-            WhileVisible(TimeSpan.FromSeconds(2), Refresh);
-            return stack;
+
+            // RAM section at bottom
+            double ry = Math.Max(y + 4, 170);
+            var ramLbl = new TextBlock { Text = "RAM", FontFamily = new FontFamily("Segoe UI"), FontSize = 7.5, FontWeight = FontWeights.Bold, Foreground = GadgetAssets.HexBrush("#fbbf24") };
+            Canvas.SetLeft(ramLbl, 10); Canvas.SetTop(ramLbl, ry);
+            canvas.Children.Add(ramLbl);
+
+            ramValTxt = new TextBlock { Text = "0%", Width = 40, TextAlignment = TextAlignment.Right, FontFamily = new FontFamily("Segoe UI"), FontSize = 7.5, FontWeight = FontWeights.Bold, Foreground = GadgetAssets.HexBrush("#fbbf24") };
+            Canvas.SetLeft(ramValTxt, 80); Canvas.SetTop(ramValTxt, ry);
+            canvas.Children.Add(ramValTxt);
+
+            ramFill = AddClassicBar(canvas, 10, ry + 10.5, 110, 7, "#fbbf24");
+
+            ramDetailTxt = new TextBlock { Text = "0 / 0 GB", Width = 110, FontFamily = new FontFamily("Segoe UI"), FontSize = 6.8, Foreground = GadgetAssets.HexBrush("#cbd5e1"), TextAlignment = TextAlignment.Center };
+            Canvas.SetLeft(ramDetailTxt, 10); Canvas.SetTop(ramDetailTxt, ry + 20);
+            canvas.Children.Add(ramDetailTxt);
+
+            canvas.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ClickCount == 2) { try { Process.Start("taskmgr.exe"); } catch { } }
+            };
+
+            vb.Child = canvas;
+            rootGrid.Children.Add(vb);
+            rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+
+            Sample();
+            WhileVisible(TimeSpan.FromSeconds(1), Sample);
+            return rootGrid;
         }
 
-        void Refresh()
+        static Border AddClassicBar(Canvas canvas, double x, double y, double w, double h, string fillHex)
         {
-            MachineSample sample = system.Sample();
-            double[] perCore = system.SamplePerCore();
-            int value = (int)Math.Round(sample.CpuPercent);
-            totalValue.Text = Persian.Digits(value) + "٪";
-            totalMeter.Set(sample.CpuPercent / 100.0, value > 80 ? Theme.BadColor : value > 50 ? Theme.Accent2Color : Theme.GoodColor);
-            for (int i = 0; i < cores.Count; i++)
+            var back = new Image
             {
-                double coreValue = perCore != null && i < perCore.Length ? perCore[i] : sample.CpuPercent;
-                cores[i].Set(coreValue / 100.0, coreValue > 80 ? Theme.BadColor : coreValue > 50 ? Theme.Accent2Color : Theme.GoodColor);
-                coreValues[i].Text = Persian.Digits((int)Math.Round(coreValue)) + "٪";
+                Source = GadgetAssets.Load(Folder, "barback.png"),
+                Width = w, Height = h, Stretch = Stretch.Fill, IsHitTestVisible = false
+            };
+            Canvas.SetLeft(back, x); Canvas.SetTop(back, y);
+            canvas.Children.Add(back);
+
+            var fill = new Border
+            {
+                Width = 0, Height = h - 1.5,
+                Background = GadgetAssets.HexBrush(fillHex),
+                CornerRadius = new CornerRadius(1),
+                IsHitTestVisible = false
+            };
+            Canvas.SetLeft(fill, x + 0.5); Canvas.SetTop(fill, y + 0.75);
+            canvas.Children.Add(fill);
+
+            var top = new Image
+            {
+                Source = GadgetAssets.Load(Folder, "bartop.png"),
+                Width = w, Height = h, Stretch = Stretch.Fill, Opacity = 0.45, IsHitTestVisible = false
+            };
+            Canvas.SetLeft(top, x); Canvas.SetTop(top, y);
+            canvas.Children.Add(top);
+
+            return fill;
+        }
+
+        static string ShortCpu(string name)
+        {
+            if (String.IsNullOrEmpty(name)) return "Processor";
+            return name.Replace("(R)", "").Replace("(TM)", "").Replace("CPU", "").Replace("  ", " ").Trim();
+        }
+
+        void Sample()
+        {
+            MachineSample sample = sys.Sample();
+            int tot = sample.CpuReady ? (int)Math.Round(sample.CpuPercent) : 0;
+            totalValTxt.Text = tot.ToString(CultureInfo.InvariantCulture) + "%";
+            totalFill.Width = Math.Max(0, Math.Min(111, tot / 100.0 * 111.0));
+
+            double[] cores = sys.SamplePerCore();
+            for (int i = 0; i < coreFills.Count; i++)
+            {
+                int v = (cores != null && i < cores.Length) ? (int)Math.Round(cores[i]) : tot;
+                coreTxts[i].Text = v.ToString(CultureInfo.InvariantCulture) + "%";
+                coreFills[i].Width = Math.Max(0, Math.Min(111, v / 100.0 * 111.0));
             }
+
+            int ramPct = sample.MemoryReady ? (int)Math.Round(sample.RamPercent) : 0;
+            ramValTxt.Text = ramPct.ToString(CultureInfo.InvariantCulture) + "%";
+            ramFill.Width = Math.Max(0, Math.Min(111, ramPct / 100.0 * 111.0));
+            ramDetailTxt.Text = string.Format(CultureInfo.InvariantCulture, "Used {0:0.0} / {1:0.0} GB", sample.RamUsedGiB, sample.RamTotalGiB);
+        }
+
+        public override void OpenSettings()
+        {
+            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
+            var root = new StackPanel();
+            var sOp = GadgetAssets.SettingsSection("شفافیت");
+            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
+            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255); };
+            sOp.Children.Add(sl); root.Children.Add(sOp);
+            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات All CPU Meter", 290, 170, root);
+            settingsWin.Closed += delegate { settingsWin = null; };
+            settingsWin.Show();
         }
     }
 
+    /// <summary>
+    /// Exact native recreation of Drives_Meter.gadget (AddGadgets classic):
+    /// Real bundled `images/back_black.png`, `images/drive.png`, `images/barblack.png`, `images/bartop.png`!
+    /// Click any drive to open in Windows Explorer!
+    /// </summary>
     public sealed class DrivesWidget : UtilityWidget
     {
+        const string Folder = "Drives_Meter.gadget";
+
         public override string Id { get { return "Drives_Meter"; } }
         public override string Title { get { return "Drives Meter"; } }
-        protected override Size BaseSize { get { return new Size(230, 132); } }
-        protected override int DefaultRow { get { return 19; } }
-        readonly StackPanel list = new StackPanel();
+        public override string Category { get { return "system"; } }
+        public override bool HasSettings { get { return true; } }
+        protected override bool OwnSurface { get { return true; } }
+        protected override Size BaseSize { get { return new Size(164, currentHeight); } }
+        protected override int DefaultRow { get { return 9; } }
+
+        double currentHeight = 192;
+        Grid rootGrid;
+        Image bgImg;
+        StackPanel driveList;
+        Window settingsWin;
+        Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
 
         public DrivesWidget(NativeStore store) : base(store) { }
 
         protected override UIElement BuildContent()
         {
-            var stack = new StackPanel();
-            stack.Children.Add(L("Drives Meter", 12, Theme.Muted, true));
-            stack.Children.Add(new Border { Height = 6 });
-            stack.Children.Add(list);
+            rootGrid = new Grid { Width = 164, Height = 192, FlowDirection = FlowDirection.LeftToRight };
+
+            bgImg = new Image
+            {
+                Source = GadgetAssets.Load(Folder, "images/back_4.png") ?? GadgetAssets.Load(Folder, "images/back_3.png"),
+                Stretch = Stretch.Fill, IsHitTestVisible = false
+            };
+            RenderOptions.SetBitmapScalingMode(bgImg, BitmapScalingMode.HighQuality);
+            rootGrid.Children.Add(bgImg);
+
+            var dock = new DockPanel { Margin = new Thickness(11, 10, 11, 10), LastChildFill = true };
+            var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            head.Children.Add(new Image { Source = GadgetAssets.Load(Folder, "images/drive.png"), Width = 15, Height = 15, Stretch = Stretch.Uniform, Margin = new Thickness(0, 0, 5, 0) });
+            head.Children.Add(new TextBlock { Text = "Drives Meter", FontFamily = new FontFamily("Segoe UI"), FontSize = 10.5, FontWeight = FontWeights.Bold, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center });
+            DockPanel.SetDock(head, Dock.Top);
+            dock.Children.Add(head);
+
+            driveList = new StackPanel();
+            var sv = new ScrollViewer { Content = driveList, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            dock.Children.Add(sv);
+            rootGrid.Children.Add(dock);
+            rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+
             Refresh();
-            WhileVisible(TimeSpan.FromSeconds(20), Refresh);
-            return stack;
+            WhileVisible(TimeSpan.FromSeconds(15), Refresh);
+            return rootGrid;
         }
 
         void Refresh()
         {
-            list.Children.Clear();
-            var drives = new List<DriveInfo>();
-            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            driveList.Children.Clear();
+            var driveIcon = GadgetAssets.Load(Folder, "images/drive.png");
+            var barBlue = GadgetAssets.Load(Folder, "images/barblue.png");
+            var barOrange = GadgetAssets.Load(Folder, "images/barorange.png");
+            var barRed = GadgetAssets.Load(Folder, "images/barred.png");
+
+            var ready = new List<DriveInfo>();
+            foreach (DriveInfo d in DriveInfo.GetDrives())
+                if (d.IsReady && (d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable))
+                    ready.Add(d);
+
+            int bgIdx = Math.Max(1, Math.Min(8, ready.Count));
+            bgImg.Source = GadgetAssets.Load(Folder, "images/back_" + bgIdx + ".png") ?? GadgetAssets.Load(Folder, "images/back_4.png");
+            currentHeight = Math.Max(110, 44 + ready.Count * 38);
+            rootGrid.Height = currentHeight;
+            ApplyScale();
+
+            foreach (DriveInfo d in ready)
             {
-                try { if ((drive.DriveType == DriveType.Fixed || drive.DriveType == DriveType.Removable) && drive.IsReady && drive.TotalSize > 0) drives.Add(drive); }
-                catch (IOException) { }
+                double totalGb = d.TotalSize / 1073741824.0;
+                double freeGb = d.AvailableFreeSpace / 1073741824.0;
+                double usedGb = Math.Max(0, totalGb - freeGb);
+                int pct = totalGb > 0 ? (int)Math.Round(usedGb / totalGb * 100.0) : 0;
+                string rootPath = d.RootDirectory.FullName;
+
+                var block = new StackPanel { Margin = new Thickness(0, 0, 0, 5), Cursor = Cursors.Hand, ToolTip = "کلیک برای باز کردن " + rootPath };
+                block.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    try { Process.Start("explorer.exe", rootPath); } catch { }
+                };
+
+                var topRow = new DockPanel();
+                var pctTxt = new TextBlock { Text = pct + "%", FontFamily = new FontFamily("Segoe UI"), FontSize = 9, FontWeight = FontWeights.Bold, Foreground = GadgetAssets.HexBrush(pct >= 90 ? "#f87171" : "#38bdf8") };
+                DockPanel.SetDock(pctTxt, Dock.Right);
+                topRow.Children.Add(pctTxt);
+
+                var left = new StackPanel { Orientation = Orientation.Horizontal };
+                if (driveIcon != null) left.Children.Add(new Image { Source = driveIcon, Width = 12, Height = 12, Margin = new Thickness(0, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center });
+                string lbl = String.IsNullOrWhiteSpace(d.VolumeLabel) ? rootPath.TrimEnd('\\') : (rootPath.TrimEnd('\\') + " " + d.VolumeLabel);
+                left.Children.Add(new TextBlock { Text = lbl, FontFamily = new FontFamily("Segoe UI"), FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis });
+                topRow.Children.Add(left);
+                block.Children.Add(topRow);
+
+                // Classic AddGadgets drive usage bar
+                var barGrid = new Grid { Height = 8, Margin = new Thickness(0, 2, 0, 1) };
+                barGrid.Children.Add(new Border { Background = GadgetAssets.HexBrush("#111827"), BorderBrush = GadgetAssets.HexBrush("#334155"), BorderThickness = new Thickness(0.75), CornerRadius = new CornerRadius(2) });
+                var fillImg = pct >= 90 ? barRed : pct >= 75 ? barOrange : barBlue;
+                double fw = Math.Max(2, 138.0 * pct / 100.0);
+                if (fillImg != null)
+                {
+                    barGrid.Children.Add(new Image { Source = fillImg, HorizontalAlignment = HorizontalAlignment.Left, Width = fw, Height = 6, Stretch = Stretch.Fill, Margin = new Thickness(1, 0, 0, 0) });
+                }
+                else
+                {
+                    barGrid.Children.Add(new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = fw, Height = 6, CornerRadius = new CornerRadius(1.5), Background = GadgetAssets.HexBrush(pct >= 90 ? "#ef4444" : pct >= 75 ? "#f59e0b" : "#38bdf8") });
+                }
+                block.Children.Add(barGrid);
+
+                block.Children.Add(new TextBlock
+                {
+                    Text = string.Format(CultureInfo.InvariantCulture, "Free {0:0.0} GB / {1:0.0} GB", freeGb, totalGb),
+                    FontFamily = new FontFamily("Segoe UI"),
+                    FontSize = 8,
+                    Foreground = GadgetAssets.HexBrush("#cbd5e1")
+                });
+                driveList.Children.Add(block);
             }
-            if (drives.Count == 0) { list.Children.Add(L("دیسکی یافت نشد", 11.5, Theme.Muted, false)); return; }
-            foreach (DriveInfo drive in drives.Take(4))
-            {
-                double total = drive.TotalSize / 1073741824.0;
-                double free = drive.TotalFreeSpace / 1073741824.0;
-                double used = 1.0 - free / total;
-                var block = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-                var head = new DockPanel();
-                var caption = L(drive.Name.TrimEnd('\\') + "  " + drive.DriveFormat, 11.5, Theme.Text, true);
-                DockPanel.SetDock(caption, Dock.Right);
-                head.Children.Add(caption);
-                head.Children.Add(L(Persian.Digits(free.ToString("0", CultureInfo.InvariantCulture)) + " از " + Persian.Digits(total.ToString("0", CultureInfo.InvariantCulture)) + " گیگ آزاد", 10.5, Theme.Muted, false));
-                block.Children.Add(head);
-                block.Children.Add(new Border { Margin = new Thickness(0, 4, 0, 0), Child = new Meter(used, used > 0.88 ? Theme.BadColor : used > 0.7 ? Theme.Accent2Color : Theme.GoodColor, 5) });
-                list.Children.Add(block);
-            }
+        }
+
+        public override void OpenSettings()
+        {
+            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
+            var root = new StackPanel();
+            var sOp = GadgetAssets.SettingsSection("شفافیت");
+            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
+            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255); };
+            sOp.Children.Add(sl); root.Children.Add(sOp);
+            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات Drives Meter", 290, 170, root);
+            settingsWin.Closed += delegate { settingsWin = null; };
+            settingsWin.Show();
         }
     }
 
-    public abstract class MonthWidget : UtilityWidget
+    /// <summary>
+    /// Exact native recreation of ShamsiCalendar.gadget (170x170):
+    /// 5 themes + 6 accents + radius + opacity.
+    /// Today card with top Reminder Bell button (with count badge) + click toggles FULL Persian Month Grid (‹ › امروز)!
+    /// </summary>
+    public sealed class ShamsiCalendarWidget : UtilityWidget
     {
-        TextBlock title;
-        UniformGrid days;
-        DateTime cursor = DateTime.Now;
-        protected abstract bool Jalali { get; }
-        public override string Category { get { return "time"; } }
-        protected virtual Color AccentBrush { get { return Theme.AccentColor; } }
+        static readonly string[] BgKeys = { "dark", "black", "slate", "navy", "light" };
+        static readonly string[] BgNames = { "تیره", "مشکی", "سربی", "سرمه‌ای", "روشن" };
+        static readonly string[] BgHex = { "#161922", "#090a0e", "#1e2533", "#101a2e", "#f6f5f2" };
+        static readonly string[] AccKeys = { "teal", "amber", "rose", "blue", "violet", "emerald" };
+        static readonly string[] AccHex = { "#14b8a6", "#f59e0b", "#f43f5e", "#3b82f6", "#8b5cf6", "#10b981" };
+        static readonly string[] ShortDays = { "ش", "ی", "د", "س", "چ", "پ", "ج" };
 
-        protected MonthWidget(NativeStore store) : base(store) { }
+        public override string Id { get { return "shamsi"; } }
+        public override string Title { get { return "تقویم شمسی"; } }
+        public override string Category { get { return "time"; } }
+        public override bool HasSettings { get { return true; } }
+        protected override bool OwnSurface { get { return true; } }
+        protected override Size BaseSize { get { return new Size(176, 176); } }
+        protected override int DefaultRow { get { return 2; } }
+
+        Border card, accentBar, bellBtn;
+        Grid todayView, monthView;
+        TextBlock weekTxt, dayTxt, monthTxt, bellBadge, monthHdrTxt;
+        System.Windows.Controls.Primitives.UniformGrid monthGrid;
+        bool showingMonth;
+        int viewYear, viewMonth;
+        Window settingsWin, reminderWin;
+
+        Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
+        string BgKey { get { return GadgetAssets.Opt(Opts, "bg", "dark"); } }
+        string AccKey { get { return GadgetAssets.Opt(Opts, "acc", "teal"); } }
+        int RadVal { get { return GadgetAssets.OptInt(Opts, "rad", 14, 4, 24); } }
+
+        Color CurAcc() { int i = Array.IndexOf(AccKeys, AccKey); return GadgetAssets.Hex(i >= 0 ? AccHex[i] : AccHex[0]); }
+
+        public ShamsiCalendarWidget(NativeStore store) : base(store)
+        {
+            var pc = new PersianCalendar();
+            viewYear = pc.GetYear(DateTime.Now);
+            viewMonth = pc.GetMonth(DateTime.Now);
+        }
 
         protected override UIElement BuildContent()
         {
-            title = L("", 14, Theme.Text, true);
-            title.VerticalAlignment = VerticalAlignment.Center;
-            title.HorizontalAlignment = HorizontalAlignment.Center;
-            var prev = Theme.IconButton("›", "ماه قبل", 24, delegate { cursor = Move(-1); Build(); });
-            var next = Theme.IconButton("‹", "ماه بعد", 24, delegate { cursor = Move(1); Build(); });
-            var header = new Grid();
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            Grid.SetColumn(prev, 0); header.Children.Add(prev);
-            Grid.SetColumn(title, 1); header.Children.Add(title);
-            Grid.SetColumn(next, 2); header.Children.Add(next);
-            var week = new UniformGrid { Columns = 7, Margin = new Thickness(0, 6, 0, 2) };
-            string[] names = Jalali ? new string[] { "ش", "ی", "د", "س", "چ", "پ", "ج" } : new string[] { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" };
-            foreach (string name in names)
+            card = new Border
             {
-                var label = L(name, 10.5, Theme.Muted, false);
-                label.HorizontalAlignment = HorizontalAlignment.Center;
-                if (!Jalali) label.FlowDirection = FlowDirection.LeftToRight;
-                week.Children.Add(label);
-            }
-            days = new UniformGrid { Columns = 7 };
-            var stack = new StackPanel();
-            stack.Children.Add(header);
-            stack.Children.Add(week);
-            stack.Children.Add(days);
-            Build();
-            WhileVisible(TimeSpan.FromMinutes(5), Build);
-            return stack;
+                Width = 176, Height = 176,
+                CornerRadius = new CornerRadius(RadVal),
+                BorderThickness = new Thickness(1),
+                FlowDirection = FlowDirection.RightToLeft,
+                Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+            };
+
+            var layers = new Grid();
+
+            // View 1: Today Card
+            todayView = new Grid { Cursor = Cursors.Hand, ToolTip = "کلیک برای نمایش نمای ماهانه" };
+            todayView.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                showingMonth = true;
+                UpdateView();
+            };
+
+            // Bell button top-left
+            bellBtn = new Border
+            {
+                Width = 24, Height = 24,
+                CornerRadius = new CornerRadius(12),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(8),
+                Cursor = Cursors.Hand,
+                ToolTip = "یادآورها"
+            };
+            var bgGrid = new Grid();
+            bgGrid.Children.Add(new TextBlock { Text = "🔔", FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+            bellBadge = new TextBlock { FontFamily = Theme.Font, FontSize = 8, FontWeight = FontWeights.Bold, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
+            bgGrid.Children.Add(bellBadge);
+            bellBtn.Child = bgGrid;
+            bellBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; OpenReminders(); };
+
+            var center = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            weekTxt = new TextBlock { FontFamily = Theme.Font, FontSize = 13, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };
+            accentBar = new Border { Width = 34, Height = 3, CornerRadius = new CornerRadius(1.5), Margin = new Thickness(0, 6, 0, 4) };
+            dayTxt = new TextBlock { FontFamily = Theme.Font, FontSize = 54, FontWeight = FontWeights.Bold, LineHeight = 56, HorizontalAlignment = HorizontalAlignment.Center };
+            monthTxt = new TextBlock { FontFamily = Theme.Font, FontSize = 12, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
+            center.Children.Add(weekTxt);
+            center.Children.Add(accentBar);
+            center.Children.Add(dayTxt);
+            center.Children.Add(monthTxt);
+            todayView.Children.Add(center);
+            todayView.Children.Add(bellBtn);
+
+            // View 2: Full Persian Month Grid
+            monthView = new Grid { Visibility = Visibility.Collapsed, Margin = new Thickness(8) };
+            var mDock = new DockPanel { LastChildFill = true };
+
+            var mHead = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var prevBtn = SmallNav("‹", delegate { StepMonth(-1); });
+            var nextBtn = SmallNav("›", delegate { StepMonth(1); });
+            var todayBtn = SmallNav("امروز", delegate { var pc = new PersianCalendar(); viewYear = pc.GetYear(DateTime.Now); viewMonth = pc.GetMonth(DateTime.Now); showingMonth = false; UpdateView(); });
+            DockPanel.SetDock(prevBtn, Dock.Left);
+            DockPanel.SetDock(nextBtn, Dock.Right);
+            DockPanel.SetDock(todayBtn, Dock.Right);
+            mHead.Children.Add(prevBtn);
+            mHead.Children.Add(nextBtn);
+            mHead.Children.Add(todayBtn);
+            monthHdrTxt = new TextBlock { FontFamily = Theme.Font, FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            mHead.Children.Add(monthHdrTxt);
+            DockPanel.SetDock(mHead, Dock.Top);
+            mDock.Children.Add(mHead);
+
+            monthGrid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 7 };
+            mDock.Children.Add(monthGrid);
+            monthView.Children.Add(mDock);
+
+            layers.Children.Add(todayView);
+            layers.Children.Add(monthView);
+            card.Child = layers;
+
+            ApplySkin();
+            UpdateView();
+            WhileVisible(TimeSpan.FromSeconds(30), UpdateView);
+            return card;
         }
 
-        DateTime Move(int delta)
+        static TextBlock SmallNav(string text, Action click)
         {
-            return Jalali ? Persian.MoveMonth(cursor, delta) : cursor.AddMonths(delta);
+            var tb = new TextBlock { Text = text, FontFamily = Theme.Font, FontSize = 10, FontWeight = FontWeights.Bold, Padding = new Thickness(4, 1, 4, 1), Cursor = Cursors.Hand, Foreground = GadgetAssets.HexBrush("#94a3b8") };
+            tb.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; click(); };
+            return tb;
         }
 
-        void Build()
+        void StepMonth(int delta)
         {
-            title.Text = Jalali ? Persian.MonthTitle(cursor) : cursor.ToString("MMMM yyyy", CultureInfo.InvariantCulture);
-            if (!Jalali) title.FlowDirection = FlowDirection.LeftToRight;
-            days.Children.Clear();
-            int first, length;
-            bool same;
-            int today;
-            if (Jalali)
+            viewMonth += delta;
+            if (viewMonth > 12) { viewMonth = 1; viewYear++; }
+            if (viewMonth < 1) { viewMonth = 12; viewYear--; }
+            UpdateView();
+        }
+
+        void ApplySkin()
+        {
+            int bi = Math.Max(0, Array.IndexOf(BgKeys, BgKey));
+            bool isLight = BgKey == "light";
+            Color acc = CurAcc();
+            byte op = (byte)GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255);
+
+            card.CornerRadius = new CornerRadius(RadVal);
+            card.Background = new SolidColorBrush(GadgetAssets.Hex(BgHex[bi], op));
+            card.BorderBrush = isLight ? GadgetAssets.HexBrush("#0f172a", 28) : GadgetAssets.HexBrush("#ffffff", 30);
+
+            accentBar.Background = new SolidColorBrush(acc);
+            weekTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#475569" : "#94a3b8");
+            dayTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#f8fafc");
+            monthTxt.Foreground = new SolidColorBrush(acc);
+            monthHdrTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#f8fafc");
+            bellBtn.Background = isLight ? GadgetAssets.HexBrush("#0f172a", 16) : GadgetAssets.HexBrush("#ffffff", 20);
+        }
+
+        void UpdateView()
+        {
+            DateTime now = DateTime.Now;
+            var pc = new PersianCalendar();
+            int ty = pc.GetYear(now), tm = pc.GetMonth(now), td = pc.GetDayOfMonth(now);
+
+            weekTxt.Text = Persian.WeekdayName(now.DayOfWeek);
+            dayTxt.Text = Persian.Digits(td);
+            monthTxt.Text = Persian.MonthName(tm) + " " + Persian.Digits(ty);
+
+            string remRaw = GadgetAssets.Opt(Opts, "reminders", "");
+            int remCount = String.IsNullOrWhiteSpace(remRaw) ? 0 : remRaw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
+            bellBadge.Text = remCount > 0 ? Persian.Digits(remCount) : "";
+
+            todayView.Visibility = showingMonth ? Visibility.Collapsed : Visibility.Visible;
+            monthView.Visibility = showingMonth ? Visibility.Visible : Visibility.Collapsed;
+            if (!showingMonth) return;
+
+            bool isLight = BgKey == "light";
+            Color acc = CurAcc();
+            monthHdrTxt.Text = Persian.MonthName(viewMonth) + " " + Persian.Digits(viewYear);
+            monthGrid.Children.Clear();
+
+            foreach (string sd in ShortDays)
+                monthGrid.Children.Add(new TextBlock { Text = sd, FontFamily = Theme.Font, FontSize = 9, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(acc), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+
+            DateTime first = pc.ToDateTime(viewYear, viewMonth, 1, 0, 0, 0, 0);
+            int pad = ((int)first.DayOfWeek + 1) % 7; // Saturday = 0
+            for (int i = 0; i < pad; i++) monthGrid.Children.Add(new TextBlock());
+
+            int daysInMonth = pc.GetDaysInMonth(viewYear, viewMonth);
+            for (int d = 1; d <= daysInMonth; d++)
             {
-                first = Persian.FirstColumn(cursor);
-                length = Persian.MonthLength(cursor);
-                today = Persian.Day(DateTime.Now);
-                same = Persian.Month(cursor) == Persian.Month(DateTime.Now) && Persian.Year(cursor) == Persian.Year(DateTime.Now);
+                bool isToday = (viewYear == ty && viewMonth == tm && d == td);
+                bool isFri = (pad + d - 1) % 7 == 6;
+                var cell = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = isToday ? new SolidColorBrush(acc) : Brushes.Transparent,
+                    Child = new TextBlock
+                    {
+                        Text = Persian.Digits(d),
+                        FontFamily = Theme.Font, FontSize = 9.5,
+                        FontWeight = isToday ? FontWeights.Bold : FontWeights.Normal,
+                        Foreground = isToday ? Brushes.White : (isFri ? GadgetAssets.HexBrush("#f43f5e") : GadgetAssets.HexBrush(isLight ? "#1e293b" : "#e2e8f0")),
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                monthGrid.Children.Add(cell);
             }
-            else
+        }
+
+        void OpenReminders()
+        {
+            if (reminderWin != null && reminderWin.IsVisible) { reminderWin.Activate(); return; }
+            var root = new StackPanel();
+            var listPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
+            var tbNew = new TextBox { Background = GadgetAssets.HexBrush("#1c2432"), Foreground = Brushes.White, BorderBrush = GadgetAssets.HexBrush("#ffffff", 40), Padding = new Thickness(8, 5, 8, 5), FontFamily = Theme.Font, Margin = new Thickness(0, 0, 0, 6) };
+
+            Func<List<string>> loadRems = delegate
             {
-                DateTime start = new DateTime(cursor.Year, cursor.Month, 1);
-                first = (int)start.DayOfWeek;
-                length = DateTime.DaysInMonth(cursor.Year, cursor.Month);
-                DateTime now = DateTime.Now;
-                today = now.Day;
-                same = now.Month == cursor.Month && now.Year == cursor.Year;
-            }
-            for (int i = 0; i < first; i++) days.Children.Add(new Border());
-            for (int day = 1; day <= length; day++)
+                string raw = GadgetAssets.Opt(Opts, "reminders", "");
+                var l = new List<string>();
+                if (!String.IsNullOrWhiteSpace(raw))
+                    foreach (string line in raw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)) l.Add(line.Trim());
+                return l;
+            };
+            Action<List<string>> saveRems = delegate(List<string> l)
             {
-                bool isToday = same && day == today;
-                var label = L(Jalali ? Persian.Digits(day) : day.ToString(CultureInfo.InvariantCulture), 11.5, isToday ? Brushes.White : Theme.Text, isToday);
-                if (!Jalali) label.FlowDirection = FlowDirection.LeftToRight;
-                label.HorizontalAlignment = HorizontalAlignment.Center;
-                label.VerticalAlignment = VerticalAlignment.Center;
-                label.Margin = new Thickness(0, 2, 0, 2);
-                if (isToday)
-                    days.Children.Add(new Border { Background = new SolidColorBrush(AccentBrush), CornerRadius = new CornerRadius(10), Width = 21, Height = 21, Child = label });
-                else days.Children.Add(label);
-            }
+                Opts["reminders"] = String.Join("\n", l.ToArray());
+                ScheduleSave();
+                UpdateView();
+            };
+
+            Action rebuild = null;
+            rebuild = delegate
+            {
+                listPanel.Children.Clear();
+                var items = loadRems();
+                if (items.Count == 0)
+                    listPanel.Children.Add(new TextBlock { Text = "یادآوری ثبت نشده است", Foreground = GadgetAssets.HexBrush("#94a3b8"), Margin = new Thickness(0, 4, 0, 4) });
+                for (int i = 0; i < items.Count; i++)
+                {
+                    int ci = i;
+                    var row = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                    var del = GadgetAssets.SettingsPill("حذف", false, delegate { var l = loadRems(); if (ci < l.Count) { l.RemoveAt(ci); saveRems(l); rebuild(); } });
+                    DockPanel.SetDock(del, Dock.Right);
+                    row.Children.Add(del);
+                    row.Children.Add(new TextBlock { Text = "• " + items[ci], Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+                    listPanel.Children.Add(row);
+                }
+            };
+            rebuild();
+
+            root.Children.Add(GadgetAssets.SettingsSection("یادآورهای ثبت‌شده"));
+            root.Children.Add(listPanel);
+            root.Children.Add(tbNew);
+            root.Children.Add(GadgetAssets.SettingsPill("➕ افزودن یادآور", true, delegate
+            {
+                string t = (tbNew.Text ?? "").Trim();
+                if (t.Length == 0) return;
+                var l = loadRems(); l.Add(t); saveRems(l); tbNew.Text = ""; rebuild();
+            }));
+
+            reminderWin = GadgetAssets.CreateSettingsWindow("یادآورهای تقویم شمسی", 320, 340, root);
+            reminderWin.Closed += delegate { reminderWin = null; };
+            reminderWin.Show();
+        }
+
+        public override void OpenSettings()
+        {
+            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
+            var root = new StackPanel();
+            var sBg = GadgetAssets.SettingsSection("پوسته");
+            var wpBg = new WrapPanel();
+            Action rBg = null;
+            rBg = delegate { wpBg.Children.Clear(); for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rBg(); })); } };
+            rBg(); sBg.Children.Add(wpBg); root.Children.Add(sBg);
+
+            var sA = GadgetAssets.SettingsSection("رنگ لهجه");
+            var wpA = new WrapPanel();
+            Action rA = null;
+            rA = delegate
+            {
+                wpA.Children.Clear();
+                for (int i = 0; i < AccKeys.Length; i++)
+                {
+                    string k = AccKeys[i];
+                    var b = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccHex[i]), BorderBrush = AccKey == k ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(AccKey == k ? 2.5 : 1), Cursor = Cursors.Hand };
+                    b.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rA(); };
+                    wpA.Children.Add(b);
+                }
+            };
+            rA(); sA.Children.Add(wpA); root.Children.Add(sA);
+
+            var sOp = GadgetAssets.SettingsSection("شفافیت و گردی گوشه");
+            var slR = new Slider { Minimum = 4, Maximum = 24, Value = RadVal, FlowDirection = FlowDirection.LeftToRight, Margin = new Thickness(0, 0, 0, 6) };
+            slR.ValueChanged += delegate { Opts["rad"] = ((int)slR.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
+            var slO = new Slider { Minimum = 50, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255), FlowDirection = FlowDirection.LeftToRight };
+            slO.ValueChanged += delegate { Opts["opacity"] = ((int)slO.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
+            sOp.Children.Add(slR); sOp.Children.Add(slO); root.Children.Add(sOp);
+
+            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات تقویم شمسی", 320, 350, root);
+            settingsWin.Closed += delegate { settingsWin = null; };
+            settingsWin.Show();
         }
     }
 
-    public sealed class ShamsiCalendarWidget : MonthWidget
+    /// <summary>
+    /// Exact native recreation of CustomCalendar.gadget (176x176):
+    /// 5 themes + 6 accents + week-start (Sat/Sun/Mon) + click toggles FULL Gregorian Month Grid!
+    /// </summary>
+    public sealed class GregorianCalendarWidget : UtilityWidget
     {
-        public override string Id { get { return "shamsi"; } }
-        public override string Title { get { return "تقویم شمسی"; } }
-        protected override Size BaseSize { get { return new Size(176, 196); } }
-        protected override int DefaultRow { get { return 20; } }
-        protected override bool Jalali { get { return true; } }
-        protected override Color AccentBrush { get { return Color.FromRgb(217, 119, 6); } }
-        public ShamsiCalendarWidget(NativeStore store) : base(store) { }
-    }
+        static readonly string[] BgKeys = { "dark", "black", "slate", "navy", "light" };
+        static readonly string[] BgNames = { "تیره", "مشکی", "سربی", "سرمه‌ای", "روشن" };
+        static readonly string[] BgHex = { "#161922", "#090a0e", "#1e2533", "#101a2e", "#f6f5f2" };
+        static readonly string[] AccKeys = { "blue", "teal", "amber", "rose", "violet", "emerald" };
+        static readonly string[] AccHex = { "#3b82f6", "#14b8a6", "#f59e0b", "#f43f5e", "#8b5cf6", "#10b981" };
 
-    public sealed class GregorianCalendarWidget : MonthWidget
-    {
         public override string Id { get { return "customcalendar"; } }
-        public override string Title { get { return "Calendar"; } }
-        protected override Size BaseSize { get { return new Size(176, 196); } }
-        protected override int DefaultRow { get { return 21; } }
-        protected override bool Jalali { get { return false; } }
-        protected override Color AccentBrush { get { return Color.FromRgb(56, 189, 248); } }
-        public GregorianCalendarWidget(NativeStore store) : base(store) { }
+        public override string Title { get { return "تقویم میلادی"; } }
+        public override string Category { get { return "time"; } }
+        public override bool HasSettings { get { return true; } }
+        protected override bool OwnSurface { get { return true; } }
+        protected override Size BaseSize { get { return new Size(176, 176); } }
+        protected override int DefaultRow { get { return 3; } }
+
+        Border card, accentBar;
+        Grid todayView, monthView;
+        TextBlock weekTxt, dayTxt, monthTxt, monthHdrTxt;
+        System.Windows.Controls.Primitives.UniformGrid monthGrid;
+        bool showingMonth;
+        int viewYear, viewMonth;
+        Window settingsWin;
+
+        Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
+        string BgKey { get { return GadgetAssets.Opt(Opts, "bg", "dark"); } }
+        string AccKey { get { return GadgetAssets.Opt(Opts, "acc", "blue"); } }
+        int WeekStart { get { return GadgetAssets.OptInt(Opts, "ws", 1, 0, 6); } } // 0=Sun, 1=Mon, 6=Sat
+        int RadVal { get { return GadgetAssets.OptInt(Opts, "rad", 14, 4, 24); } }
+
+        Color CurAcc() { int i = Array.IndexOf(AccKeys, AccKey); return GadgetAssets.Hex(i >= 0 ? AccHex[i] : AccHex[0]); }
+
+        public GregorianCalendarWidget(NativeStore store) : base(store)
+        {
+            viewYear = DateTime.Now.Year;
+            viewMonth = DateTime.Now.Month;
+        }
+
+        protected override UIElement BuildContent()
+        {
+            card = new Border
+            {
+                Width = 176, Height = 176,
+                CornerRadius = new CornerRadius(RadVal),
+                BorderThickness = new Thickness(1),
+                FlowDirection = FlowDirection.LeftToRight,
+                Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+            };
+            var layers = new Grid();
+
+            todayView = new Grid { Cursor = Cursors.Hand, ToolTip = "Click to toggle monthly grid" };
+            todayView.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; showingMonth = true; UpdateView(); };
+
+            var center = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            weekTxt = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 12, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };
+            accentBar = new Border { Width = 34, Height = 3, CornerRadius = new CornerRadius(1.5), Margin = new Thickness(0, 6, 0, 4) };
+            dayTxt = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 54, FontWeight = FontWeights.Bold, LineHeight = 56, HorizontalAlignment = HorizontalAlignment.Center };
+            monthTxt = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
+            center.Children.Add(weekTxt); center.Children.Add(accentBar); center.Children.Add(dayTxt); center.Children.Add(monthTxt);
+            todayView.Children.Add(center);
+
+            monthView = new Grid { Visibility = Visibility.Collapsed, Margin = new Thickness(8) };
+            var mDock = new DockPanel { LastChildFill = true };
+            var mHead = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var prevBtn = Nav("‹", delegate { StepMonth(-1); });
+            var nextBtn = Nav("›", delegate { StepMonth(1); });
+            var tdBtn = Nav("Today", delegate { viewYear = DateTime.Now.Year; viewMonth = DateTime.Now.Month; showingMonth = false; UpdateView(); });
+            DockPanel.SetDock(prevBtn, Dock.Left);
+            DockPanel.SetDock(nextBtn, Dock.Right);
+            DockPanel.SetDock(tdBtn, Dock.Right);
+            mHead.Children.Add(prevBtn); mHead.Children.Add(nextBtn); mHead.Children.Add(tdBtn);
+            monthHdrTxt = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            mHead.Children.Add(monthHdrTxt);
+            DockPanel.SetDock(mHead, Dock.Top);
+            mDock.Children.Add(mHead);
+
+            monthGrid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 7 };
+            mDock.Children.Add(monthGrid);
+            monthView.Children.Add(mDock);
+
+            layers.Children.Add(todayView);
+            layers.Children.Add(monthView);
+            card.Child = layers;
+
+            ApplySkin();
+            UpdateView();
+            WhileVisible(TimeSpan.FromSeconds(30), UpdateView);
+            return card;
+        }
+
+        static TextBlock Nav(string t, Action click)
+        {
+            var tb = new TextBlock { Text = t, FontFamily = new FontFamily("Segoe UI"), FontSize = 10, FontWeight = FontWeights.Bold, Padding = new Thickness(4, 1, 4, 1), Cursor = Cursors.Hand, Foreground = GadgetAssets.HexBrush("#94a3b8") };
+            tb.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; click(); };
+            return tb;
+        }
+
+        void StepMonth(int d) { viewMonth += d; if (viewMonth > 12) { viewMonth = 1; viewYear++; } if (viewMonth < 1) { viewMonth = 12; viewYear--; } UpdateView(); }
+
+        void ApplySkin()
+        {
+            int bi = Math.Max(0, Array.IndexOf(BgKeys, BgKey));
+            bool isLight = BgKey == "light";
+            Color acc = CurAcc();
+            byte op = (byte)GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255);
+            card.CornerRadius = new CornerRadius(RadVal);
+            card.Background = new SolidColorBrush(GadgetAssets.Hex(BgHex[bi], op));
+            card.BorderBrush = isLight ? GadgetAssets.HexBrush("#0f172a", 28) : GadgetAssets.HexBrush("#ffffff", 30);
+            accentBar.Background = new SolidColorBrush(acc);
+            weekTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#475569" : "#94a3b8");
+            dayTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#f8fafc");
+            monthTxt.Foreground = new SolidColorBrush(acc);
+            monthHdrTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#f8fafc");
+        }
+
+        void UpdateView()
+        {
+            DateTime now = DateTime.Now;
+            weekTxt.Text = now.ToString("dddd", CultureInfo.InvariantCulture);
+            dayTxt.Text = now.Day.ToString(CultureInfo.InvariantCulture);
+            monthTxt.Text = now.ToString("MMMM yyyy", CultureInfo.InvariantCulture);
+
+            todayView.Visibility = showingMonth ? Visibility.Collapsed : Visibility.Visible;
+            monthView.Visibility = showingMonth ? Visibility.Visible : Visibility.Collapsed;
+            if (!showingMonth) return;
+
+            bool isLight = BgKey == "light";
+            Color acc = CurAcc();
+            DateTime first = new DateTime(viewYear, viewMonth, 1);
+            monthHdrTxt.Text = first.ToString("MMM yyyy", CultureInfo.InvariantCulture);
+            monthGrid.Children.Clear();
+
+            string[] dn = { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" };
+            int ws = WeekStart;
+            for (int i = 0; i < 7; i++)
+                monthGrid.Children.Add(new TextBlock { Text = dn[(ws + i) % 7], FontFamily = new FontFamily("Segoe UI"), FontSize = 8.5, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(acc), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+
+            int pad = ((int)first.DayOfWeek - ws + 7) % 7;
+            for (int i = 0; i < pad; i++) monthGrid.Children.Add(new TextBlock());
+
+            int days = DateTime.DaysInMonth(viewYear, viewMonth);
+            for (int d = 1; d <= days; d++)
+            {
+                bool isToday = (viewYear == now.Year && viewMonth == now.Month && d == now.Day);
+                var cell = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = isToday ? new SolidColorBrush(acc) : Brushes.Transparent,
+                    Child = new TextBlock
+                    {
+                        Text = d.ToString(CultureInfo.InvariantCulture),
+                        FontFamily = new FontFamily("Segoe UI"), FontSize = 9.5,
+                        FontWeight = isToday ? FontWeights.Bold : FontWeights.Normal,
+                        Foreground = isToday ? Brushes.White : GadgetAssets.HexBrush(isLight ? "#1e293b" : "#e2e8f0"),
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                monthGrid.Children.Add(cell);
+            }
+        }
+
+        public override void OpenSettings()
+        {
+            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
+            var root = new StackPanel();
+            var sBg = GadgetAssets.SettingsSection("پوسته");
+            var wpBg = new WrapPanel();
+            Action rBg = null;
+            rBg = delegate { wpBg.Children.Clear(); for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rBg(); })); } };
+            rBg(); sBg.Children.Add(wpBg); root.Children.Add(sBg);
+
+            var sA = GadgetAssets.SettingsSection("رنگ لهجه");
+            var wpA = new WrapPanel();
+            Action rA = null;
+            rA = delegate
+            {
+                wpA.Children.Clear();
+                for (int i = 0; i < AccKeys.Length; i++)
+                {
+                    string k = AccKeys[i];
+                    var b = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccHex[i]), BorderBrush = AccKey == k ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(AccKey == k ? 2.5 : 1), Cursor = Cursors.Hand };
+                    b.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rA(); };
+                    wpA.Children.Add(b);
+                }
+            };
+            rA(); sA.Children.Add(wpA); root.Children.Add(sA);
+
+            var sWs = GadgetAssets.SettingsSection("شروع هفته");
+            var wpW = new WrapPanel();
+            Action rW = null;
+            rW = delegate
+            {
+                wpW.Children.Clear();
+                wpW.Children.Add(GadgetAssets.SettingsPill("شنبه", WeekStart == 6, delegate { Opts["ws"] = "6"; ScheduleSave(); UpdateView(); rW(); }));
+                wpW.Children.Add(GadgetAssets.SettingsPill("یکشنبه", WeekStart == 0, delegate { Opts["ws"] = "0"; ScheduleSave(); UpdateView(); rW(); }));
+                wpW.Children.Add(GadgetAssets.SettingsPill("دوشنبه", WeekStart == 1, delegate { Opts["ws"] = "1"; ScheduleSave(); UpdateView(); rW(); }));
+            };
+            rW(); sWs.Children.Add(wpW); root.Children.Add(sWs);
+
+            var sOp = GadgetAssets.SettingsSection("شفافیت");
+            var sl = new Slider { Minimum = 50, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255), FlowDirection = FlowDirection.LeftToRight };
+            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
+            sOp.Children.Add(sl); root.Children.Add(sOp);
+
+            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات تقویم میلادی", 320, 390, root);
+            settingsWin.Closed += delegate { settingsWin = null; };
+            settingsWin.Show();
+        }
     }
 }

@@ -38,8 +38,14 @@ namespace NiHubNative
                 Theme.InitFonts(root);
                 if (testing) return SelfTest.Run(args[1]);
                 store = new NativeStore(Path.Combine(root, "data"));
+                bool firstRun = !File.Exists(store.FileName);
                 ClipboardHub.Initialize(store);
                 widgets.AddRange(CreateWidgets(store));
+                if (firstRun)
+                {
+                    int imported = LegacyImporter.ImportReadOnly(store, widgets);
+                    if (imported > 0) store.Save();
+                }
                 AssignDefaults(widgets);
                 foreach (NativeWidget widget in widgets) widget.Initialize();
                 CreateTray();

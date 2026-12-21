@@ -528,6 +528,31 @@ namespace NiHubNative
             path.TextWrapping = TextWrapping.Wrap;
             path.ToolTip = store.FileName;
             state.Children.Add(path);
+            var impBtn = new Button
+            {
+                Content = "درون‌ریزی چیدمان و تنظیمات از نسخه قبلی (GadgetHub)",
+                FontFamily = Theme.Font, FontSize = 11.5, FontWeight = FontWeights.SemiBold,
+                Background = Theme.Accent, Foreground = Brushes.White,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(12, 6, 12, 6),
+                Margin = new Thickness(0, 10, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            impBtn.Click += delegate
+            {
+                int count = LegacyImporter.ImportReadOnly(store, widgets);
+                save();
+                foreach (NativeWidget w in widgets)
+                {
+                    if (w.Enabled) w.ShowWidget();
+                    else if (w.IsVisible) w.Hide();
+                }
+                MessageBox.Show(
+                    count > 0 ? ("چیدمان و تنظیمات " + Persian.Digits(count) + " ویجت از نسخه قبلی (GadgetHub) با موفقیت وارد شد.") : "فایل تنظیمات نسخه قبلی (AppData\\Roaming\\GadgetHub\\settings.json) یافت نشد.",
+                    "درون‌ریزی از نسخه قبلی", MessageBoxButton.OK, MessageBoxImage.Information);
+            };
+            state.Children.Add(impBtn);
             panel.Children.Add(Box(state));
             return panel;
         }

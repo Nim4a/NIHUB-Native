@@ -91,13 +91,13 @@ namespace NiHubNative
                 string resolved = exists ? path : ResolveOnPath(path);
                 if (resolved != null) { path = resolved; exists = true; }
 
-                // First try crisp 48x48 ExtraLarge shell image list icon.
+                // First try highest-resolution 256x256 Jumbo shell image list icon, then 48x48 ExtraLarge.
                 var idxInfo = new SHFILEINFO();
                 uint idxFlags = SHGFI_SYSICONINDEX | (exists ? 0u : SHGFI_USEFILEATTRIBUTES);
                 IntPtr res = SHGetFileInfo(path, FILE_ATTRIBUTE_NORMAL, ref idxInfo, (uint)Marshal.SizeOf(typeof(SHFILEINFO)), idxFlags);
                 if (res != IntPtr.Zero)
                 {
-                    foreach (int sizeKind in new int[] { SHIL_EXTRALARGE, SHIL_JUMBO })
+                    foreach (int sizeKind in new int[] { SHIL_JUMBO, SHIL_EXTRALARGE })
                     {
                         Guid iid = IID_IImageList;
                         IntPtr himl;
