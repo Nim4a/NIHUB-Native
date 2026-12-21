@@ -20,8 +20,10 @@ if ($p.ExitCode -ne 0 -or !(Test-Path $report)) { throw "Native self-test failed
 $checks = Get-Content $report -Encoding UTF8
 $required = @(
     'isolated-storage','notes-roundtrip','notes-navigation','backup-recovery',
-    'clock','calendar','system-memory','window-lifecycle','manager-native',
-    'scale-persistence','catalog-time','default-layout','no-webview'
+    'clock','calendar','system-memory','all-cpu-cores','core-audio',
+    'clipboard-persist','shell-icons','catalog-time','default-layout',
+    'cyberclock-themes','flipclock-flap','topfive-modes','window-lifecycle',
+    'manager-native','scale-persistence','no-webview'
 )
 foreach ($name in $required) {
     if ($checks -notcontains ('PASS ' + $name)) { throw "Missing: $name" }

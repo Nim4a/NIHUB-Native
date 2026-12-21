@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,6 +19,7 @@ namespace NiHubNative
 
         public static int GetPercent()
         {
+            if (CoreAudio.Available()) return CoreAudio.GetVolume();
             uint raw;
             if (waveOutGetVolume(IntPtr.Zero, out raw) != 0) return 0;
             uint left = raw & 0xFFFF;
@@ -29,8 +29,19 @@ namespace NiHubNative
         public static void SetPercent(int percent)
         {
             int clamped = Math.Max(0, Math.Min(100, percent));
+            if (CoreAudio.Available()) { CoreAudio.SetVolume(clamped); return; }
             uint channel = (uint)Math.Round(clamped / 100.0 * 65535.0);
             waveOutSetVolume(IntPtr.Zero, channel | (channel << 16));
+        }
+
+        public static bool Muted
+        {
+            get { return CoreAudio.Available() && CoreAudio.GetMute(); }
+        }
+
+        public static void ToggleMute()
+        {
+            if (CoreAudio.Available()) CoreAudio.SetMute(!CoreAudio.GetMute());
         }
     }
 
@@ -39,53 +50,175 @@ namespace NiHubNative
         readonly bool detailed;
         Slider slider;
         TextBlock label;
+        Button deviceBtn;
+        Slider micSlider;
+        TextBlock micLabel;
+        Button micMuteBtn;
         bool updating;
 
         public override string Id { get { return detailed ? "sounddeck" : "audiooutput"; } }
         public override string Title { get { return detailed ? "SoundDeck" : "AudioOutput"; } }
-        protected override Size BaseSize { get { return detailed ? new Size(250, 132) : new Size(214, 104); } }
+        public override string Category { get { return "tools"; } }
+        public override bool HasSettings { get { return true; } }
+        protected override Size BaseSize { get { return detailed ? new Size(276, 178) : new Size(238, 124); } }
         protected override int DefaultRow { get { return detailed ? 15 : 14; } }
 
-        public VolumeWidget(NativeStore store, bool detailed) : base(store) { this.detailed = detailed; }
+        public VolumeWidget(NativeStore store, bool detailed) : base(store)
+        {
+            this.detailed = detailed;
+            PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
+            {
+                int delta = e.Delta > 0 ? 5 : -5;
+                Audio.SetPercent(Audio.GetPercent() + delta);
+                Refresh();
+                e.Handled = true;
+            };
+        }
+
+        public override void OpenSettings()
+        {
+            OpenDeviceMenu();
+        }
+
+        protected override void PopulateContextMenu(ContextMenu menu)
+        {
+            menu.Items.Add(MenuOption("انتخاب دستگاه خروجی صدا…", OpenDeviceMenu));
+            menu.Items.Add(MenuOption("بی‌صدا / وصل صدا", delegate { Audio.ToggleMute(); Refresh(); }));
+        }
 
         protected override UIElement BuildContent()
         {
             var stack = new StackPanel();
             var head = new DockPanel();
             var title = L(detailed ? "SoundDeck" : "AudioOutput", 12, Theme.Muted, true);
-            DockPanel.SetDock(title, Dock.Right);
+            title.FlowDirection = FlowDirection.LeftToRight;
+            DockPanel.SetDock(title, Dock.Left);
             head.Children.Add(title);
             label = L("", 13, Theme.Text, true);
+            label.HorizontalAlignment = HorizontalAlignment.Right;
             head.Children.Add(label);
             stack.Children.Add(head);
-            slider = new Slider { Minimum = 0, Maximum = 100, TickFrequency = 1, IsSnapToTickEnabled = true, IsMoveToPointEnabled = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Thickness(0, 6, 0, 4), Value = Audio.GetPercent() };
+
+            deviceBtn = Flat("خروجی پیش‌فرض ▾", OpenDeviceMenu);
+            deviceBtn.Height = 26;
+            deviceBtn.FontSize = 11;
+            deviceBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            deviceBtn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            deviceBtn.Margin = new Thickness(0, 6, 0, 2);
+            deviceBtn.ToolTip = "کلیک برای تغییر دستگاه خروجی صدا";
+            stack.Children.Add(deviceBtn);
+
+            slider = new Slider
+            {
+                Minimum = 0, Maximum = 100, TickFrequency = 1,
+                IsSnapToTickEnabled = true, IsMoveToPointEnabled = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                Margin = new Thickness(0, 4, 0, 4),
+                Value = Audio.GetPercent()
+            };
             slider.ValueChanged += delegate
             {
                 if (updating) return;
                 Audio.SetPercent((int)slider.Value);
-                label.Text = Persian.Digits((int)slider.Value) + "٪";
-                ScheduleSave();
+                label.Text = Persian.Digits((int)slider.Value) + "٪" + (Audio.Muted ? " · بی‌صدا" : "");
             };
             stack.Children.Add(slider);
+
             var row = new StackPanel { Orientation = Orientation.Horizontal };
-            var mute = Flat("۰", delegate { Audio.SetPercent(0); Refresh(); });
-            mute.ToolTip = "بی‌صدا";
+            var mute = Flat("بی‌صدا", delegate { Audio.ToggleMute(); Refresh(); });
+            mute.Height = 25;
+            mute.FontSize = 11;
+            mute.ToolTip = "بی‌صدا / فعال کردن صدا";
             mute.Margin = new Thickness(0, 0, 6, 0);
             row.Children.Add(mute);
             if (detailed)
             {
-                var half = Flat("۵۰", delegate { Audio.SetPercent(50); Refresh(); });
-                half.ToolTip = "صدای ۵۰ درصد";
+                var half = Flat("۵۰٪", delegate { Audio.SetPercent(50); Refresh(); });
+                half.Height = 25;
+                half.FontSize = 11;
                 half.Margin = new Thickness(0, 0, 6, 0);
                 row.Children.Add(half);
             }
-            var full = Flat("۱۰۰", delegate { Audio.SetPercent(100); Refresh(); });
-            full.ToolTip = "حداکثر صدا";
+            var full = Flat("۱۰۰٪", delegate { Audio.SetPercent(100); Refresh(); });
+            full.Height = 25;
+            full.FontSize = 11;
             row.Children.Add(full);
             stack.Children.Add(row);
+
+            if (detailed)
+            {
+                stack.Children.Add(new Border { Height = 1, Background = Theme.Line, Margin = new Thickness(0, 7, 0, 6) });
+                var micRow = new DockPanel();
+                micMuteBtn = Flat("میکروفون", delegate
+                {
+                    if (!CoreAudio.HasMic()) return;
+                    CoreAudio.SetMicMute(!CoreAudio.GetMicMute());
+                    Refresh();
+                });
+                micMuteBtn.Height = 24;
+                micMuteBtn.FontSize = 10.5;
+                micMuteBtn.Margin = new Thickness(0, 0, 6, 0);
+                DockPanel.SetDock(micMuteBtn, Dock.Left);
+                micRow.Children.Add(micMuteBtn);
+
+                micLabel = L("—", 11, Theme.Muted, true);
+                micLabel.VerticalAlignment = VerticalAlignment.Center;
+                micLabel.MinWidth = 34;
+                micLabel.TextAlignment = TextAlignment.Right;
+                DockPanel.SetDock(micLabel, Dock.Right);
+                micRow.Children.Add(micLabel);
+
+                micSlider = new Slider
+                {
+                    Minimum = 0, Maximum = 100, TickFrequency = 1,
+                    IsSnapToTickEnabled = true, IsMoveToPointEnabled = true,
+                    FlowDirection = FlowDirection.LeftToRight,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(4, 0, 4, 0)
+                };
+                micSlider.ValueChanged += delegate
+                {
+                    if (updating || !CoreAudio.HasMic()) return;
+                    CoreAudio.SetMicVolume((int)micSlider.Value);
+                    micLabel.Text = Persian.Digits((int)micSlider.Value) + "٪";
+                };
+                micRow.Children.Add(micSlider);
+                stack.Children.Add(micRow);
+            }
+
             Refresh();
-            WhileVisible(TimeSpan.FromSeconds(4), Refresh);
+            WhileVisible(TimeSpan.FromSeconds(3), Refresh);
             return stack;
+        }
+
+        void OpenDeviceMenu()
+        {
+            var devices = CoreAudio.ListOutputDevices();
+            var menu = new ContextMenu { FlowDirection = FlowDirection.RightToLeft, FontFamily = Theme.Font };
+            if (devices.Count == 0)
+            {
+                menu.Items.Add(new MenuItem { Header = "دستگاه خروجی فعالی پیدا نشد", IsEnabled = false });
+            }
+            else
+            {
+                foreach (AudioDeviceInfo dev in devices)
+                {
+                    AudioDeviceInfo captured = dev;
+                    var item = new MenuItem
+                    {
+                        Header = (captured.IsDefault ? "✓  " : "    ") + captured.Name,
+                        FontWeight = captured.IsDefault ? FontWeights.Bold : FontWeights.Normal
+                    };
+                    item.Click += delegate
+                    {
+                        CoreAudio.SetDefaultOutputDevice(captured.Id);
+                        Refresh();
+                    };
+                    menu.Items.Add(item);
+                }
+            }
+            menu.PlacementTarget = deviceBtn;
+            menu.IsOpen = true;
         }
 
         void Refresh()
@@ -93,8 +226,30 @@ namespace NiHubNative
             int value = Audio.GetPercent();
             updating = true;
             slider.Value = value;
+            if (micSlider != null)
+            {
+                bool hasMic = CoreAudio.HasMic();
+                micSlider.IsEnabled = hasMic;
+                micMuteBtn.IsEnabled = hasMic;
+                if (hasMic)
+                {
+                    int mv = CoreAudio.GetMicVolume();
+                    bool mm = CoreAudio.GetMicMute();
+                    micSlider.Value = mv;
+                    micLabel.Text = mm ? "قطع" : Persian.Digits(mv) + "٪";
+                    micMuteBtn.Foreground = mm ? Theme.Bad : Theme.Text;
+                }
+                else
+                {
+                    micLabel.Text = "ندارد";
+                }
+            }
             updating = false;
-            label.Text = Persian.Digits(value) + "٪";
+            label.Text = Persian.Digits(value) + "٪" + (Audio.Muted ? " · بی‌صدا" : "");
+            string devName = CoreAudio.GetDefaultOutputName();
+            if (String.IsNullOrEmpty(devName)) devName = "خروجی سیستم";
+            if (devName.Length > 26) devName = devName.Substring(0, 26) + "…";
+            deviceBtn.Content = "🔊  " + devName + "  ▾";
         }
     }
 
@@ -102,20 +257,31 @@ namespace NiHubNative
     {
         public override string Id { get { return "wavevolume"; } }
         public override string Title { get { return "موج صدا"; } }
-        protected override Size BaseSize { get { return new Size(268, 104); } }
+        public override string Category { get { return "tools"; } }
+        protected override Size BaseSize { get { return new Size(268, 108); } }
         protected override int DefaultRow { get { return 16; } }
         readonly List<Rectangle> bars = new List<Rectangle>();
         TextBlock label;
+        double smoothed;
         double phase;
 
-        public WaveWidget(NativeStore store) : base(store) { }
+        public WaveWidget(NativeStore store) : base(store)
+        {
+            PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
+            {
+                Audio.SetPercent(Audio.GetPercent() + (e.Delta > 0 ? 5 : -5));
+                Refresh();
+                e.Handled = true;
+            };
+        }
 
         protected override UIElement BuildContent()
         {
             var grid = new Grid();
             grid.RowDefinitions.Add(new RowDefinition());
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            var canvas = new Canvas { Height = 56, ClipToBounds = true };
+            var canvas = new Canvas { Height = 58, ClipToBounds = true, Cursor = Cursors.Hand, ToolTip = "اسکرول موس برای تغییر صدا · کلیک برای بی‌صدا" };
+            canvas.MouseLeftButtonUp += delegate { Audio.ToggleMute(); Refresh(); };
             const int count = 26;
             for (int i = 0; i < count; i++)
             {
@@ -133,7 +299,7 @@ namespace NiHubNative
             var external = new StackPanel();
             external.Children.Add(grid);
             Refresh();
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(75) };
             timer.Tick += delegate { if (IsVisible) Animate(); };
             IsVisibleChanged += delegate { if (IsVisible) timer.Start(); else timer.Stop(); };
             Closed += delegate { timer.Stop(); };
@@ -143,16 +309,27 @@ namespace NiHubNative
 
         void Refresh()
         {
-            label.Text = "صدای سیستم: " + Persian.Digits(Audio.GetPercent()) + "٪";
+            string state = Audio.Muted ? " · بی‌صدا" : "";
+            label.Text = "صدای سیستم: " + Persian.Digits(Audio.GetPercent()) + "٪" + state;
         }
 
         void Animate()
         {
-            phase += 0.28;
+            phase += 0.22;
+            bool muted = Audio.Muted;
+            float peak = (!muted && CoreAudio.Available()) ? CoreAudio.GetPeak() : 0f;
+            smoothed = Math.Max(peak, smoothed * 0.85);
+            if (smoothed < 0.004) smoothed = 0;
+            // Subtle idle breath scaled by volume when audio is silent, full live VU when playing.
+            double vol = muted ? 0.0 : Audio.GetPercent() / 100.0;
+            double idle = smoothed > 0.01 ? 0.0 : vol * 0.08;
             for (int i = 0; i < bars.Count; i++)
             {
-                double wave = (Math.Sin(phase + i * 0.55) + 1) / 2 * (Math.Sin(phase * 0.4 + i * 0.2) + 1) / 2;
-                bars[i].Height = 4 + wave * 44;
+                double center = 1.0 - Math.Abs(i - (bars.Count - 1) / 2.0) / ((bars.Count - 1) / 2.0);
+                double flutter = 0.72 + 0.28 * Math.Sin(phase + i * 0.45);
+                double wave = (smoothed + idle) * (0.35 + 0.65 * center) * flutter;
+                bars[i].Height = 4 + wave * 48;
+                bars[i].Opacity = muted ? 0.35 : 1.0;
             }
             Refresh();
         }
@@ -162,65 +339,110 @@ namespace NiHubNative
     {
         public override string Id { get { return "niclip"; } }
         public override string Title { get { return "کلیپ‌بورد"; } }
-        protected override Size BaseSize { get { return new Size(280, 210); } }
+        public override string Category { get { return "tools"; } }
+        protected override Size BaseSize { get { return new Size(286, 224); } }
         protected override int DefaultRow { get { return 17; } }
         readonly StackPanel list = new StackPanel();
-        readonly List<string> items = new List<string>();
-        string lastSeen = "";
+        TextBlock countLabel;
+        TextBlock statusLabel;
+        Action handler;
 
         public ClipWidget(NativeStore store) : base(store) { }
 
         protected override UIElement BuildContent()
         {
+            ClipboardHub.Initialize(Store);
             var stack = new StackPanel();
-            stack.Children.Add(L("کلیپ‌بورد", 12, Theme.Muted, true));
-            var hint = L("آخرین متن‌های کپی‌شده را نگه می‌دارد؛ برای کپی دوباره، روی هر کدام بزن.", 10.5, Theme.Muted, false);
-            hint.TextWrapping = TextWrapping.Wrap;
-            hint.Margin = new Thickness(0, 4, 0, 7);
-            stack.Children.Add(hint);
-            var clear = Flat("پاک کردن", delegate { items.Clear(); lastSeen = ""; Render(); });
-            clear.HorizontalAlignment = HorizontalAlignment.Right;
-            clear.Margin = new Thickness(0, 0, 0, 6);
-            clear.ToolTip = "پاک کردن تاریخچه";
-            stack.Children.Add(clear);
-            stack.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 120 });
-            Poll();
-            Render();
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
-            timer.Tick += delegate { if (IsVisible) Poll(); };
-            IsVisibleChanged += delegate { if (IsVisible) timer.Start(); else timer.Stop(); };
-            Closed += delegate { timer.Stop(); };
-            timer.Start();
-            return stack;
-        }
+            var head = new DockPanel();
+            countLabel = L("۰ مورد", 10.5, Theme.Muted, false);
+            countLabel.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(countLabel, Dock.Right);
+            head.Children.Add(countLabel);
+            head.Children.Add(L("کلیپ‌بورد", 12.5, Theme.Text, true));
+            stack.Children.Add(head);
 
-        void Poll()
-        {
-            string text = "";
-            try { if (Clipboard.ContainsText()) text = Clipboard.GetText().Trim(); }
-            catch (Exception) { return; }
-            if (text.Length == 0 || text == lastSeen) return;
-            lastSeen = text;
-            items.Remove(text);
-            items.Insert(0, text.Length > 400 ? text.Substring(0, 400) + "…" : text);
-            while (items.Count > 12) items.RemoveAt(items.Count - 1);
+            var bar = new DockPanel { Margin = new Thickness(0, 6, 0, 6) };
+            var clear = Flat("پاک کردن", delegate { ClipboardHub.Clear(); });
+            clear.Height = 24;
+            clear.FontSize = 10.5;
+            clear.ToolTip = "پاک کردن موارد غیرسنجاق‌شده";
+            DockPanel.SetDock(clear, Dock.Right);
+            bar.Children.Add(clear);
+            statusLabel = L("کلیک = کپی · ★ = سنجاق (ذخیره روی دیسک)", 10, Theme.Muted, false);
+            statusLabel.VerticalAlignment = VerticalAlignment.Center;
+            bar.Children.Add(statusLabel);
+            stack.Children.Add(bar);
+
+            stack.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 136 });
+            handler = delegate { Dispatcher.BeginInvoke(new Action(Render)); };
+            ClipboardHub.Changed += handler;
+            Closed += delegate { ClipboardHub.Changed -= handler; };
+            ClipboardHub.Poll();
             Render();
+            WhileVisible(TimeSpan.FromMilliseconds(900), ClipboardHub.Poll);
+            return stack;
         }
 
         void Render()
         {
             list.Children.Clear();
-            if (items.Count == 0)
+            ClipItem[] items = ClipboardHub.SnapshotItems();
+            countLabel.Text = Persian.Digits(items.Length) + " مورد";
+            if (items.Length == 0)
             {
                 list.Children.Add(L("هنوز چیزی کپی نشده", 11, Theme.Muted, false));
                 return;
             }
-            foreach (string entry in items)
+            foreach (ClipItem item in items)
             {
-                string value = entry;
-                var button = new Button { Content = value.Replace("\r", " ").Replace("\n", " "), FontFamily = Theme.Font, FontSize = 11.5, Foreground = Theme.Text, Background = Theme.CardAlt, BorderThickness = new Thickness(0), Padding = new Thickness(9, 6, 9, 6), Margin = new Thickness(0, 0, 0, 4), Cursor = Cursors.Hand, HorizontalContentAlignment = HorizontalAlignment.Right, ToolTip = "کپی دوباره" };
-                button.Click += delegate { try { Clipboard.SetText(value); } catch (Exception) { } };
-                list.Children.Add(button);
+                string value = item.Text;
+                bool isPinned = item.Pinned;
+                var row = new DockPanel();
+
+                var del = new Button
+                {
+                    Content = "×", Width = 20, Height = 20, FontSize = 11, FontFamily = Theme.Font,
+                    Foreground = Theme.Muted, Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "حذف"
+                };
+                del.Click += delegate(object s, RoutedEventArgs e) { e.Handled = true; ClipboardHub.Remove(value); };
+                DockPanel.SetDock(del, Dock.Right);
+                row.Children.Add(del);
+
+                var pin = new Button
+                {
+                    Content = isPinned ? "★" : "☆", Width = 22, Height = 20, FontSize = 12, FontFamily = Theme.Font,
+                    Foreground = isPinned ? Theme.Accent2 : Theme.Muted, Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = isPinned ? "برداشتن سنجاق" : "سنجاق کردن"
+                };
+                pin.Click += delegate(object s, RoutedEventArgs e) { e.Handled = true; ClipboardHub.TogglePin(value); };
+                DockPanel.SetDock(pin, Dock.Right);
+                row.Children.Add(pin);
+
+                var text = L(value.Replace("\r", " ").Replace("\n", " "), 11.5, Theme.Text, isPinned);
+                text.TextTrimming = TextTrimming.CharacterEllipsis;
+                text.TextWrapping = TextWrapping.NoWrap;
+                text.VerticalAlignment = VerticalAlignment.Center;
+                row.Children.Add(text);
+
+                var card = new Border
+                {
+                    Background = Theme.CardAlt,
+                    BorderBrush = isPinned ? Theme.Accent2 : Theme.Line,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Margin = new Thickness(0, 0, 0, 4),
+                    Cursor = Cursors.Hand,
+                    ToolTip = value,
+                    Child = row
+                };
+                card.MouseLeftButtonUp += delegate
+                {
+                    ClipboardHub.Copy(value);
+                    statusLabel.Text = "در کلیپ‌بورد کپی شد ✓";
+                };
+                list.Children.Add(card);
             }
         }
     }

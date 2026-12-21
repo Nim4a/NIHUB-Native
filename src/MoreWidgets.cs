@@ -51,6 +51,9 @@ namespace NiHubNative
                 grid.Children.Add(cell);
             }
             stack.Children.Add(grid);
+            // Warm up baseline counters so first real tick computes an exact delta.
+            system.Sample();
+            system.SamplePerCore();
             Refresh();
             WhileVisible(TimeSpan.FromSeconds(2), Refresh);
             return stack;
@@ -59,35 +62,14 @@ namespace NiHubNative
         void Refresh()
         {
             MachineSample sample = system.Sample();
+            double[] perCore = system.SamplePerCore();
             int value = (int)Math.Round(sample.CpuPercent);
             totalValue.Text = Persian.Digits(value) + "٪";
             totalMeter.Set(sample.CpuPercent / 100.0, value > 80 ? Theme.BadColor : value > 50 ? Theme.Accent2Color : Theme.GoodColor);
-            double[] perCore = null;
-            try
-            {
-                if (PerformanceCounterCategory.Exists("Processor"))
-                {
-                    var category = new PerformanceCounterCategory("Processor");
-                    string[] instances = category.GetInstanceNames().Where(n => n != "_Total").OrderBy(n => n.Length).ThenBy(n => n).ToArray();
-                    if (instances.Length > 0)
-                    {
-                        perCore = new double[instances.Length];
-                        for (int i = 0; i < instances.Length; i++)
-                        {
-                            using (var counter = new PerformanceCounter("Processor", "% Processor Time", instances[i], true))
-                            {
-                                counter.NextValue();
-                                perCore[i] = counter.NextValue();
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception) { perCore = null; }
             for (int i = 0; i < cores.Count; i++)
             {
                 double coreValue = perCore != null && i < perCore.Length ? perCore[i] : sample.CpuPercent;
-                cores[i].Set(coreValue / 100.0, coreValue > 80 ? Theme.BadColor : Theme.GoodColor);
+                cores[i].Set(coreValue / 100.0, coreValue > 80 ? Theme.BadColor : coreValue > 50 ? Theme.Accent2Color : Theme.GoodColor);
                 coreValues[i].Text = Persian.Digits((int)Math.Round(coreValue)) + "٪";
             }
         }
@@ -148,6 +130,7 @@ namespace NiHubNative
         UniformGrid days;
         DateTime cursor = DateTime.Now;
         protected abstract bool Jalali { get; }
+        public override string Category { get { return "time"; } }
         protected virtual Color AccentBrush { get { return Theme.AccentColor; } }
 
         protected MonthWidget(NativeStore store) : base(store) { }

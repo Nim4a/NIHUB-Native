@@ -38,6 +38,7 @@ namespace NiHubNative
                 Theme.InitFonts(root);
                 if (testing) return SelfTest.Run(args[1]);
                 store = new NativeStore(Path.Combine(root, "data"));
+                ClipboardHub.Initialize(store);
                 widgets.AddRange(CreateWidgets(store));
                 AssignDefaults(widgets);
                 foreach (NativeWidget widget in widgets) widget.Initialize();
@@ -91,7 +92,7 @@ namespace NiHubNative
         }
 
 
-        static void AssignDefaults(IList<NativeWidget> list)
+        public static void AssignDefaults(IList<NativeWidget> list)
         {
             Rect area = SystemParameters.WorkArea;
             const double gap = 10, margin = 14;
@@ -131,7 +132,7 @@ namespace NiHubNative
             tray.Icon = File.Exists(icon) ? new System.Drawing.Icon(icon) : System.Drawing.SystemIcons.Application;
             tray.Text = "NiHUB Native 2";
             var menu = new Forms.ContextMenuStrip { RightToLeft = Forms.RightToLeft.Yes };
-            menu.Items.Add("مدیریت ویجتها", null, delegate { ShowManager(); });
+            menu.Items.Add("مدیریت گجت‌ها", null, delegate { ShowManager(); });
             menu.Items.Add("نمایش همه", null, delegate { SetAll(true); });
             menu.Items.Add("پنهان کردن همه", null, delegate { SetAll(false); });
             menu.Items.Add(new Forms.ToolStripSeparator());
@@ -180,7 +181,7 @@ namespace NiHubNative
             {
                 manager = new Window
                 {
-                    Title = "NiHUB Native 2 — مدیریت ویجتها",
+                    Title = "NiHUB Native 2 — مدیریت گجت‌ها",
                     Width = 1180, Height = 780, MinWidth = 860, MinHeight = 560,
                     Background = Theme.Brush(Color.FromRgb(242,238,228)), Foreground = Theme.Brush(Color.FromRgb(27,24,18)),
                     FontFamily = Theme.Font, FlowDirection = FlowDirection.RightToLeft,

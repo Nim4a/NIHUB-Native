@@ -27,6 +27,7 @@ namespace NiHubNative
         public static readonly SolidColorBrush Accent = Brush(AccentColor);
         public static readonly SolidColorBrush Accent2 = Brush(Accent2Color);
         public static readonly SolidColorBrush Good = Brush(GoodColor);
+        public static readonly SolidColorBrush Bad = Brush(BadColor);
         public static readonly SolidColorBrush Line = Brush(LineColor);
         public static readonly SolidColorBrush Card = Brush(CardColor);
         public static readonly SolidColorBrush CardAlt = Brush(CardAltColor);
@@ -85,28 +86,33 @@ namespace NiHubNative
                 FontFamily = Font,
                 Foreground = Text,
                 Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
                 ToolTip = tip,
                 Cursor = System.Windows.Input.Cursors.Hand,
                 Focusable = true
             };
             var template = new ControlTemplate(typeof(Button));
             var border = new FrameworkElementFactory(typeof(Border));
-            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(size / 2));
-            border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(Math.Min(size / 2, 10)));
+            border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            border.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
             border.Name = "Bd";
             var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
-            presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            presenter.SetValue(ContentPresenter.HorizontalAlignmentProperty, new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
             presenter.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
             border.AppendChild(presenter);
             template.VisualTree = border;
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            var hoverSetter = new Setter(Border.BackgroundProperty, new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)));
+            var hoverSetter = new Setter(Border.BorderBrushProperty, Accent2);
             hoverSetter.TargetName = "Bd";
             hover.Setters.Add(hoverSetter);
             template.Triggers.Add(hover);
             var press = new Trigger { Property = Button.IsPressedProperty, Value = true };
-            var pressSetter = new Setter(UIElement.OpacityProperty, 0.65);
+            var pressSetter = new Setter(UIElement.OpacityProperty, 0.72);
             pressSetter.TargetName = "Bd";
             press.Setters.Add(pressSetter);
             template.Triggers.Add(press);

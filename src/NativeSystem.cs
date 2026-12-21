@@ -80,8 +80,64 @@ namespace NiHubNative
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct SystemProcessorPerformanceInformation
+        {
+            public long IdleTime;
+            public long KernelTime;
+            public long UserTime;
+            public long DpcTime;
+            public long InterruptTime;
+            public uint InterruptCount;
+        }
+
+        [DllImport("ntdll.dll")]
+        static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int returnLength);
+
+        const int SystemProcessorPerformanceInformationClass = 8;
+
         long oldIdle, oldKernel, oldUser;
         bool initialized;
+        long[] prevCoreIdle;
+        long[] prevCoreTotal;
+
+        public double[] SamplePerCore()
+        {
+            int count = Math.Max(1, Environment.ProcessorCount);
+            int itemSize = Marshal.SizeOf(typeof(SystemProcessorPerformanceInformation));
+            int bufSize = itemSize * count;
+            IntPtr buffer = Marshal.AllocHGlobal(bufSize);
+            try
+            {
+                int returned;
+                int status = NtQuerySystemInformation(SystemProcessorPerformanceInformationClass, buffer, bufSize, out returned);
+                if (status != 0 || returned < itemSize) return null;
+                int actual = Math.Min(count, returned / itemSize);
+                double[] result = new double[actual];
+                long[] curIdle = new long[actual];
+                long[] curTotal = new long[actual];
+                for (int i = 0; i < actual; i++)
+                {
+                    IntPtr ptr = new IntPtr(buffer.ToInt64() + i * itemSize);
+                    var info = (SystemProcessorPerformanceInformation)Marshal.PtrToStructure(ptr, typeof(SystemProcessorPerformanceInformation));
+                    curIdle[i] = info.IdleTime;
+                    curTotal[i] = info.KernelTime + info.UserTime;
+                    if (prevCoreIdle != null && i < prevCoreIdle.Length)
+                    {
+                        long dt = curTotal[i] - prevCoreTotal[i];
+                        long di = curIdle[i] - prevCoreIdle[i];
+                        if (dt > 0 && di >= 0 && di <= dt)
+                            result[i] = Math.Max(0.0, Math.Min(100.0, 100.0 * (dt - di) / dt));
+                    }
+                }
+                bool hadPrev = prevCoreIdle != null;
+                prevCoreIdle = curIdle;
+                prevCoreTotal = curTotal;
+                return hadPrev ? result : null;
+            }
+            catch (Exception) { return null; }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
 
         public MachineSample Sample()
         {

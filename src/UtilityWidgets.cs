@@ -18,6 +18,7 @@ namespace NiHubNative
     public abstract class UtilityWidget : NativeWidget
     {
         protected UtilityWidget(NativeStore store) : base(store) { }
+        protected override bool InitiallyVisible { get { return false; } }
 
         protected static TextBlock L(string value, double size, Brush color, bool bold)
         {
@@ -26,12 +27,16 @@ namespace NiHubNative
 
         protected static Button Flat(string caption, Action click)
         {
-            var button = Theme.IconButton(caption, caption, 30, delegate { click(); });
+            var button = Theme.IconButton(caption, caption, 28, delegate { click(); });
             button.Width = Double.NaN;
             button.Padding = new Thickness(9, 0, 9, 0);
             button.MinWidth = 34;
-            button.FontSize = 12;
+            button.FontSize = 11.5;
             button.Foreground = Theme.Text;
+            button.Background = Theme.CardAlt;
+            button.BorderBrush = new SolidColorBrush(Color.FromArgb(56, 255, 255, 255));
+            button.BorderThickness = new Thickness(1);
+            button.HorizontalContentAlignment = HorizontalAlignment.Center;
             button.Content = caption;
             return button;
         }
@@ -41,43 +46,71 @@ namespace NiHubNative
     {
         public override string Id { get { return "topfive10"; } }
         public override string Title { get { return "Top 5"; } }
-        protected override Size BaseSize { get { return new Size(196, 176); } }
+        public override string Category { get { return "system"; } }
+        protected override Size BaseSize { get { return new Size(236, 212); } }
         protected override int DefaultRow { get { return 10; } }
         readonly StackPanel rows = new StackPanel();
         readonly Dictionary<int, TimeSpan> previous = new Dictionary<int, TimeSpan>();
         DateTime previousStamp = DateTime.MinValue;
+        Button toggle;
         bool byMemory;
 
         public TopFiveWidget(NativeStore store) : base(store) { }
 
+        public bool ByMemory
+        {
+            get { return byMemory; }
+            set { byMemory = value; UpdateToggleLabel(); Refresh(); }
+        }
+
+        public int RenderedRowCount { get { return rows.Children.Count; } }
+
         protected override UIElement BuildContent()
         {
-            rows.Margin = new Thickness(0, 6, 0, 0);
+            rows.Margin = new Thickness(0, 7, 0, 0);
             var head = new DockPanel();
-            var toggle = Flat("", delegate { byMemory = !byMemory; Refresh(); });
-            toggle.MinWidth = 46;
+            toggle = Flat("پردازنده", delegate { byMemory = !byMemory; UpdateToggleLabel(); Refresh(); });
+            toggle.MinWidth = 68;
             toggle.Height = 24;
             toggle.FontSize = 10.5;
-            toggle.Click += delegate { };
-            DockPanel.SetDock(toggle, Dock.Left);
+            toggle.ToolTip = "تغییر معیار مرتب‌سازی بین پردازنده و حافظه";
+            // In WPF RightToLeft, Dock.Right is inline-end (visual LEFT).
+            DockPanel.SetDock(toggle, Dock.Right);
             head.Children.Add(toggle);
-            head.Children.Add(L("Top 5", 12, Theme.Muted, true));
+            var title = L("Top 5", 12.5, Theme.Text, true);
+            title.FlowDirection = FlowDirection.LeftToRight;
+            title.HorizontalAlignment = HorizontalAlignment.Left;
+            title.VerticalAlignment = VerticalAlignment.Center;
+            head.Children.Add(title);
             var stack = new StackPanel();
             stack.Children.Add(head);
             stack.Children.Add(rows);
+            UpdateToggleLabel();
             Refresh();
             WhileVisible(TimeSpan.FromSeconds(3), Refresh);
             return stack;
         }
 
-        void Refresh()
+        void UpdateToggleLabel()
+        {
+            if (toggle != null) toggle.Content = byMemory ? "حافظه ⇄" : "پردازنده ⇄";
+        }
+
+        sealed class ProcSample
+        {
+            public string Name;
+            public double CpuPercent;
+            public double MemoryMiB;
+        }
+
+        public void Refresh()
         {
             if (rows.Parent == null) return;
             DateTime now = DateTime.UtcNow;
             double seconds = previousStamp == DateTime.MinValue ? 0 : (now - previousStamp).TotalSeconds;
             Process[] all;
             try { all = Process.GetProcesses(); } catch (Exception) { return; }
-            var scored = new List<KeyValuePair<Process, double>>();
+            var samples = new List<ProcSample>();
             var reading = new Dictionary<int, TimeSpan>();
             foreach (Process process in all)
             {
@@ -85,40 +118,67 @@ namespace NiHubNative
                 {
                     if (process.Id == 0) continue;
                     string title = process.ProcessName;
-                    TimeSpan cpu = process.TotalProcessorTime;
-                    reading[process.Id] = cpu;
-                    double value = seconds > 0 ? Math.Max(0, (cpu - (previous.ContainsKey(process.Id) ? previous[process.Id] : cpu)).TotalSeconds) / seconds / Environment.ProcessorCount * 100.0 : process.WorkingSet64;
-                    scored.Add(new KeyValuePair<Process, double>(process, value));
+                    double memMiB = process.WorkingSet64 / 1048576.0;
+                    double cpuPct = 0;
+                    try
+                    {
+                        TimeSpan cpu = process.TotalProcessorTime;
+                        reading[process.Id] = cpu;
+                        TimeSpan prevCpu;
+                        if (seconds > 0.05 && previous.TryGetValue(process.Id, out prevCpu))
+                        {
+                            double delta = Math.Max(0, (cpu - prevCpu).TotalSeconds);
+                            cpuPct = Math.Min(100.0, delta / seconds / Math.Max(1, Environment.ProcessorCount) * 100.0);
+                        }
+                    }
+                    catch (Exception) { /* protected system process */ }
+                    samples.Add(new ProcSample { Name = title, CpuPercent = cpuPct, MemoryMiB = memMiB });
                 }
                 catch (Exception) { }
+                finally
+                {
+                    try { process.Dispose(); } catch (Exception) { }
+                }
             }
             previousStamp = now;
             previous.Clear();
             foreach (var pair in reading) previous[pair.Key] = pair.Value;
-            var top = scored.OrderByDescending(p => p.Value).Take(5).ToList();
+
+            // On the very first CPU tick (no delta yet), sort by memory as a clean tie-breaker.
+            bool useMem = byMemory || seconds <= 0.05;
+            var top = (useMem
+                ? samples.OrderByDescending(p => p.MemoryMiB)
+                : samples.OrderByDescending(p => p.CpuPercent).ThenByDescending(p => p.MemoryMiB))
+                .Take(5).ToList();
+
             rows.Children.Clear();
-            double peak = top.Count > 0 ? Math.Max(1, top.Max(p => p.Value)) : 1;
-            foreach (var pair in top)
+            double peak = top.Count > 0 ? Math.Max(1.0, top.Max(p => byMemory ? p.MemoryMiB : (seconds > 0.05 ? p.CpuPercent : p.MemoryMiB))) : 1.0;
+            foreach (ProcSample item in top)
             {
-                string name = pair.Key.ProcessName;
                 var row = new StackPanel { Margin = new Thickness(0, 0, 0, 5) };
                 var line = new DockPanel();
-                var valueText = byMemory ? Persian.Digits(Math.Round(pair.Key.WorkingSet64 / 1048576.0, 1).ToString("0.0", CultureInfo.InvariantCulture)) + " مگ" : Persian.Digits(Math.Round(pair.Value, 1).ToString("0.0", CultureInfo.InvariantCulture)) + "٪";
-                var caption = L(name, 11, Theme.Text, false);
-                caption.Width = 96;
-                caption.TextTrimming = TextTrimming.CharacterEllipsis;
-                var value = L(valueText, 10.5, Theme.Muted, false);
-                DockPanel.SetDock(caption, Dock.Right);
-                line.Children.Add(caption);
+                string valueText = (byMemory || seconds <= 0.05)
+                    ? Persian.Digits(Math.Round(item.MemoryMiB, 0).ToString("0", CultureInfo.InvariantCulture)) + " مگ"
+                    : Persian.Digits(Math.Round(item.CpuPercent, 1).ToString("0.0", CultureInfo.InvariantCulture)) + "٪";
+                var value = L(valueText, 10.5, Theme.Muted, true);
+                value.MinWidth = 48;
+                value.TextAlignment = TextAlignment.Right;
+                DockPanel.SetDock(value, Dock.Right);
                 line.Children.Add(value);
+
+                var caption = L(item.Name, 11.5, Theme.Text, false);
+                caption.FlowDirection = FlowDirection.LeftToRight;
+                caption.HorizontalAlignment = HorizontalAlignment.Left;
+                caption.TextTrimming = TextTrimming.CharacterEllipsis;
+                line.Children.Add(caption);
+
                 row.Children.Add(line);
-                double ratio = byMemory ? pair.Value / Math.Max(1, top.Max(p => p.Key.WorkingSet64)) : pair.Value / peak;
-                var meter = new Meter(ratio, ratio > 0.8 ? Theme.BadColor : ratio > 0.5 ? Theme.Accent2Color : Theme.GoodColor, 3);
-                var wrap = new Border { Margin = new Thickness(0, 3, 0, 0), Child = meter };
-                row.Children.Add(wrap);
+                double metric = byMemory ? item.MemoryMiB : (seconds > 0.05 ? item.CpuPercent : item.MemoryMiB);
+                double ratio = Math.Max(0.05, Math.Min(1.0, metric / peak));
+                var meter = new Meter(ratio, ratio > 0.8 ? Theme.BadColor : ratio > 0.5 ? Theme.Accent2Color : Theme.GoodColor, 3.5);
+                row.Children.Add(new Border { Margin = new Thickness(0, 3, 0, 0), Child = meter });
                 rows.Children.Add(row);
             }
-            foreach (var pair in scored) { try { pair.Key.Dispose(); } catch (Exception) { } }
         }
     }
 
@@ -126,6 +186,7 @@ namespace NiHubNative
     {
         public override string Id { get { return "ipinfo"; } }
         public override string Title { get { return "IP Info"; } }
+        public override string Category { get { return "system"; } }
         protected override Size BaseSize { get { return new Size(272, 124); } }
         protected override int DefaultRow { get { return 11; } }
         TextBlock external;
@@ -181,6 +242,7 @@ namespace NiHubNative
     {
         public override string Id { get { return "displayoff"; } }
         public override string Title { get { return "Display Off"; } }
+        public override string Category { get { return "tools"; } }
         protected override Size BaseSize { get { return new Size(150, 104); } }
         protected override int DefaultRow { get { return 12; } }
         const uint WM_SYSCOMMAND = 0x0112;
@@ -216,9 +278,11 @@ namespace NiHubNative
     {
         public override string Id { get { return "1327-autoshutdown-gadgetsrevived-com"; } }
         public override string Title { get { return "AutoShutdown"; } }
-        protected override Size BaseSize { get { return new Size(214, 118); } }
+        public override string Category { get { return "tools"; } }
+        protected override Size BaseSize { get { return new Size(224, 120); } }
         protected override int DefaultRow { get { return 13; } }
         TextBlock state;
+        DateTime? scheduledUtc;
 
         public AutoShutdownWidget(NativeStore store) : base(store) { }
 
@@ -226,34 +290,38 @@ namespace NiHubNative
         {
             var stack = new StackPanel();
             stack.Children.Add(L("AutoShutdown", 12, Theme.Muted, true));
-            state = L("خارج نشدن زمانبندی نشده", 11.5, Theme.Text, false);
-            state.Margin = new Thickness(0, 5, 0, 7);
+            state = L("خاموش شدن زمان‌بندی نشده", 11.5, Theme.Text, false);
+            state.Margin = new Thickness(0, 5, 0, 8);
             stack.Children.Add(state);
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             foreach (int minutes in new int[] { 15, 30, 60 })
             {
                 int captured = minutes;
-                var button = Flat(Persian.Digits(minutes) + " د", delegate { schedule(captured); });
+                var button = Flat(Persian.Digits(minutes) + " د", delegate { Schedule(captured); });
                 button.Margin = new Thickness(0, 0, 5, 0);
                 button.ToolTip = "خاموش کردن رایانه پس از " + Persian.Digits(minutes) + " دقیقه";
                 row.Children.Add(button);
             }
-            var cancel = Flat("لغو", delegate { Cancel(); });
-            cancel.ToolTip = "لغو خاموش شدن زمانبندی‌شده";
+            var cancel = Flat("لغو", Cancel);
+            cancel.ToolTip = "لغو خاموش شدن زمان‌بندی‌شده";
             row.Children.Add(cancel);
             stack.Children.Add(row);
+            WhileVisible(TimeSpan.FromSeconds(1), UpdateCountdown);
             return stack;
         }
 
-        void schedule(int minutes)
+        void Schedule(int minutes)
         {
             try
             {
+                // Cancel any existing schedule cleanly first, then set new timeout.
+                var clear = Process.Start(new ProcessStartInfo("shutdown.exe", "/a") { CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
+                if (clear != null) clear.WaitForExit(1000);
                 Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t " + (minutes * 60)) { CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
-                state.Text = "خاموش شدن در " + Persian.Digits(minutes) + " دقیقه";
-                WhileVisible(TimeSpan.FromSeconds(20), ShowRemaining);
+                scheduledUtc = DateTime.UtcNow.AddMinutes(minutes);
+                UpdateCountdown();
             }
-            catch (Exception ex) { state.Text = "زمانبندی ناموفق: " + ex.Message; }
+            catch (Exception ex) { state.Text = "زمان‌بندی ناموفق: " + ex.Message; }
         }
 
         void Cancel()
@@ -261,21 +329,25 @@ namespace NiHubNative
             try
             {
                 Process.Start(new ProcessStartInfo("shutdown.exe", "/a") { CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden });
-                state.Text = "زمانبندی لغو شد";
+                scheduledUtc = null;
+                state.Text = "زمان‌بندی لغو شد";
             }
             catch (Exception ex) { state.Text = "لغو ناموفق: " + ex.Message; }
         }
 
-        void ShowRemaining()
+        void UpdateCountdown()
         {
-            try
+            if (!scheduledUtc.HasValue) return;
+            TimeSpan rem = scheduledUtc.Value - DateTime.UtcNow;
+            if (rem.TotalSeconds <= 0)
             {
-                var process = Process.Start(new ProcessStartInfo("shutdown.exe", "/query") { CreateNoWindow = true, RedirectStandardOutput = true, UseShellExecute = false });
-                string output = process.StandardOutput.ReadToEnd();
-                process.WaitForExit();
-                if (output.IndexOf("Not", StringComparison.OrdinalIgnoreCase) >= 0 || output.IndexOf("Get", StringComparison.OrdinalIgnoreCase) >= 0 && output.IndexOf("shutdown", StringComparison.OrdinalIgnoreCase) < 0) state.Text = "خاموش شدن زمانبندی نشده";
+                scheduledUtc = null;
+                state.Text = "در حال خاموش شدن…";
+                return;
             }
-            catch (Exception) { }
+            int mins = (int)rem.TotalMinutes;
+            int secs = rem.Seconds;
+            state.Text = "خاموش شدن تا " + Persian.Digits(mins) + " دقیقه و " + Persian.Digits(secs) + " ثانیه";
         }
     }
 }

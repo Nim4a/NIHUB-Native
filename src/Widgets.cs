@@ -27,6 +27,10 @@ namespace NiHubNative
         protected abstract UIElement BuildContent();
         protected virtual bool OwnSurface { get { return false; } }
         protected virtual bool InitiallyVisible { get { return true; } }
+        public virtual bool HasSettings { get { return false; } }
+        public virtual string Category { get { return "system"; } }
+        public virtual void OpenSettings() { }
+        protected virtual void PopulateContextMenu(ContextMenu menu) { }
 
         protected DispatcherTimer WhileVisible(TimeSpan interval, Action refresh)
         {
@@ -197,6 +201,14 @@ namespace NiHubNative
         ContextMenu BuildMenu()
         {
             var menu = new ContextMenu { FlowDirection = FlowDirection.RightToLeft, FontFamily = Theme.Font };
+            if (HasSettings)
+            {
+                menu.Items.Add(Item("تنظیمات ویجت…", OpenSettings));
+                menu.Items.Add(new Separator());
+            }
+            int before = menu.Items.Count;
+            PopulateContextMenu(menu);
+            if (menu.Items.Count > before) menu.Items.Add(new Separator());
             menu.Items.Add(Item("بزرگ‌تر", delegate
             {
                 Position.Scale = Math.Min(2.2, Position.Scale + 0.1);
@@ -224,6 +236,11 @@ namespace NiHubNative
             return menu;
         }
 
+        protected static MenuItem MenuOption(string header, Action action)
+        {
+            return Item(header, action);
+        }
+
         static MenuItem Item(string header, Action action)
         {
             var item = new MenuItem { Header = header };
@@ -246,10 +263,10 @@ namespace NiHubNative
     {
         TextBlock time;
         TextBlock date;
-        DispatcherTimer timer;
 
         public override string Id { get { return "clock"; } }
         public override string Title { get { return "ساعت"; } }
+        public override string Category { get { return "time"; } }
         protected override Size BaseSize { get { return new Size(248, 104); } }
         protected override int DefaultRow { get { return 0; } }
 
@@ -267,9 +284,7 @@ namespace NiHubNative
             stack.Children.Add(time);
             stack.Children.Add(date);
             Refresh(DateTime.Now);
-            timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-            timer.Tick += delegate { Refresh(DateTime.Now); };
-            timer.Start();
+            WhileVisible(TimeSpan.FromMilliseconds(500), delegate { Refresh(DateTime.Now); });
             return stack;
         }
 
@@ -285,10 +300,10 @@ namespace NiHubNative
         TextBlock title;
         UniformGrid days;
         DateTime cursor = DateTime.Now;
-        DispatcherTimer timer;
 
         public override string Id { get { return "calendar"; } }
         public override string Title { get { return "تقویم"; } }
+        public override string Category { get { return "time"; } }
         protected override Size BaseSize { get { return new Size(268, 262); } }
         protected override int DefaultRow { get { return 1; } }
 
@@ -322,9 +337,7 @@ namespace NiHubNative
             stack.Children.Add(week);
             stack.Children.Add(days);
             BuildMonth();
-            timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
-            timer.Tick += delegate { BuildMonth(); };
-            timer.Start();
+            WhileVisible(TimeSpan.FromSeconds(60), BuildMonth);
             return stack;
         }
 
@@ -361,7 +374,6 @@ namespace NiHubNative
         Border ramFill;
         Border cpuTrack;
         Border ramTrack;
-        DispatcherTimer timer;
 
         public override string Id { get { return "nimonitor"; } }
         public override string Title { get { return "مانیتور سیستم"; } }
@@ -385,10 +397,8 @@ namespace NiHubNative
             stack.Children.Add(Row("حافظه", ramValue, ramBar));
             cpuTrack.SizeChanged += delegate { Paint(); };
             ramTrack.SizeChanged += delegate { Paint(); };
-            timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-            timer.Tick += delegate { Sample(); };
-            timer.Start();
             Sample();
+            WhileVisible(TimeSpan.FromSeconds(2), Sample);
             return stack;
         }
 
@@ -464,6 +474,7 @@ namespace NiHubNative
 
         public override string Id { get { return "notes"; } }
         public override string Title { get { return "یادداشت"; } }
+        public override string Category { get { return "tools"; } }
         protected override Size BaseSize { get { return new Size(286, 232); } }
         protected override int DefaultRow { get { return 3; } }
 
@@ -584,7 +595,6 @@ namespace NiHubNative
     {
         TextBlock host;
         TextBlock addresses;
-        DispatcherTimer timer;
 
         public override string Id { get { return "network"; } }
         public override string Title { get { return "شبکه"; } }
@@ -603,9 +613,7 @@ namespace NiHubNative
             stack.Children.Add(host);
             stack.Children.Add(addresses);
             Refresh();
-            timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
-            timer.Tick += delegate { Refresh(); };
-            timer.Start();
+            WhileVisible(TimeSpan.FromSeconds(15), Refresh);
             return stack;
         }
 
@@ -627,7 +635,6 @@ namespace NiHubNative
     public sealed class DiskWidget : NativeWidget
     {
         StackPanel list;
-        DispatcherTimer timer;
 
         public override string Id { get { return "disk"; } }
         public override string Title { get { return "فضای دیسک"; } }
@@ -640,9 +647,7 @@ namespace NiHubNative
         {
             list = new StackPanel();
             Refresh();
-            timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-            timer.Tick += delegate { Refresh(); };
-            timer.Start();
+            WhileVisible(TimeSpan.FromSeconds(30), Refresh);
             return list;
         }
 

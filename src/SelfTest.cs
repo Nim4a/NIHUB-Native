@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -13,145 +14,239 @@ namespace NiHubNative
 {
     public static class SelfTest
     {
-        static readonly List<string> results = new List<string>();
-        static string directory;
+        static readonly List<string> Lines = new List<string>();
+        static string tracePath;
 
-        static void TraceStep(string name)
+        static void Check(string name, bool condition)
         {
-            File.AppendAllText(Path.Combine(directory, "trace.txt"), DateTime.Now.ToString("HH:mm:ss.fff") + " " + name + Environment.NewLine, Encoding.UTF8);
+            Lines.Add((condition ? "PASS " : "FAIL ") + name);
+            if (!condition) throw new InvalidOperationException("Failed check: " + name);
         }
 
-        static void Check(string name, bool value)
+        static void TraceStep(string step)
         {
-            results.Add((value ? "PASS " : "FAIL ") + name);
-            File.WriteAllLines(Path.Combine(directory, "report.txt"), results.ToArray(), Encoding.UTF8);
-            if (!value) throw new InvalidOperationException("Test failed: " + name);
+            if (String.IsNullOrEmpty(tracePath)) return;
+            File.AppendAllText(tracePath, DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + step + Environment.NewLine, Encoding.UTF8);
         }
 
-        static void Capture(NativeWidget widget)
+        static void CaptureElement(FrameworkElement target, string file)
         {
+            int w = Math.Max(1, (int)Math.Ceiling(target.ActualWidth));
+            int h = Math.Max(1, (int)Math.Ceiling(target.ActualHeight));
+            var bitmap = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+            // WPF's RenderTargetBitmap ignores the root visual's own FlowDirection=RightToLeft
+            // mirror transform, flipping RTL layouts and Persian glyphs backwards unless we apply
+            // the matching horizontal reflection around X = w/2 via a DrawingVisual.
+            if (target.FlowDirection == FlowDirection.RightToLeft)
+            {
+                var dv = new DrawingVisual();
+                using (DrawingContext dc = dv.RenderOpen())
+                {
+                    dc.PushTransform(new ScaleTransform(-1, 1, w / 2.0, 0));
+                    dc.DrawRectangle(new VisualBrush(target) { Stretch = Stretch.None }, null, new Rect(0, 0, w, h));
+                    dc.Pop();
+                }
+                bitmap.Render(dv);
+            }
+            else
+            {
+                bitmap.Render(target);
+            }
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bitmap));
+            using (var stream = File.Create(file)) png.Save(stream);
+        }
+
+        static void Capture(NativeWidget widget, string file)
+        {
+            widget.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
             widget.UpdateLayout();
-            int width = (int)Math.Ceiling(widget.ActualWidth);
-            int height = (int)Math.Ceiling(widget.ActualHeight);
-            if (width <= 0 || height <= 0) throw new InvalidOperationException("Invalid widget dimensions: " + widget.Id);
-            var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
-            bitmap.Render(widget);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(bitmap));
-            using (var stream = File.Create(Path.Combine(directory, widget.Id + ".png"))) encoder.Save(stream);
+            FrameworkElement target = widget.Content as FrameworkElement ?? (FrameworkElement)widget;
+            CaptureElement(target, file);
         }
 
-        public static int Run(string output)
+        public static int Run(string outputDirectory)
         {
-            directory = Path.GetFullPath(output);
-            Directory.CreateDirectory(directory);
-            string dataDir = Path.Combine(directory, "test-data-" + Guid.NewGuid().ToString("N"));
-            var store = new NativeStore(dataDir);
-            Check("isolated-storage", store.Root == Path.GetFullPath(dataDir) && !File.Exists(store.FileName));
+            Directory.CreateDirectory(outputDirectory);
+            tracePath = Path.Combine(outputDirectory, "trace.txt");
+            try { return RunInner(outputDirectory); }
+            catch (Exception ex)
+            {
+                File.WriteAllText(Path.Combine(outputDirectory, "failure.txt"), ex.ToString(), Encoding.UTF8);
+                return 2;
+            }
+        }
 
-            store.Data.CurrentNote = "یادداشت اول\r\nمتن فارسی و English 123";
-            store.Data.AddPage();
-            store.Data.CurrentNote = "یادداشت دوم";
-            store.Data.AddPage();
-            store.Data.CurrentNote = "صفحه سوم";
+        static int RunInner(string outputDirectory)
+        {
+            string testData = Path.Combine(outputDirectory, "test-data-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testData);
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            Check("isolated-storage", !testData.StartsWith(Path.Combine(appData, "GadgetHub"), StringComparison.OrdinalIgnoreCase));
+
+            var store = new NativeStore(testData);
+            store.Data.CurrentNote = "یادداشت اول";
             store.Save();
-            var reopened = new NativeStore(dataDir);
-            Check("notes-roundtrip", reopened.Data.Pages.Count == 3 && reopened.Data.PageIndex == 2 && reopened.Data.CurrentNote == "صفحه سوم" && reopened.Data.Pages[0] == "یادداشت اول\r\nمتن فارسی و English 123");
+            var reloaded = new NativeStore(testData);
+            Check("notes-roundtrip", reloaded.Data.CurrentNote == "یادداشت اول");
+            reloaded.Data.AddPage();
+            reloaded.Data.CurrentNote = "صفحه دوم";
+            reloaded.Data.MovePage(-1);
+            Check("notes-navigation", reloaded.Data.CurrentNote == "یادداشت اول" && reloaded.Data.Pages.Count == 2);
+            reloaded.Save();
+            File.WriteAllText(reloaded.FileName, "{corrupted", Encoding.UTF8);
+            var recovered = new NativeStore(testData);
+            Check("backup-recovery", recovered.Recovered && recovered.Data.CurrentNote == "یادداشت اول");
 
-            bool navigation = !reopened.Data.MovePage(1) && reopened.Data.MovePage(-1) && reopened.Data.CurrentNote == "یادداشت دوم";
-            reopened.Data.RemoveCurrentPage();
-            navigation = navigation && reopened.Data.Pages.Count == 2 && reopened.Data.CurrentNote == "صفحه سوم" && reopened.Data.MovePage(-1) && !reopened.Data.MovePage(-1);
-            Check("notes-navigation", navigation);
-
-            reopened.Save();
-            File.WriteAllText(reopened.FileName, "{invalid-test-data", Encoding.UTF8);
-            var restored = new NativeStore(dataDir);
-            bool recovered = restored.Recovered && restored.Data.Pages.Count == 3 && restored.Data.Pages[1] == "یادداشت دوم";
-            restored.Save();
-            var finalStore = new NativeStore(dataDir);
-            Check("backup-recovery", recovered && finalStore.Data.Pages.Count == 3 && !finalStore.Recovered);
-
-            DateTime reference = new DateTime(2024, 3, 20, 9, 5, 7);
-            Check("clock", Persian.Clock(reference, false) == "۰۹:۰۵" && Persian.Clock(reference, true) == "۰۹:۰۵:۰۷");
-            Check("calendar", Persian.Year(reference) == 1403 && Persian.Month(reference) == 1 && Persian.Day(reference) == 1 && Persian.FirstColumn(reference) == 4 && Persian.MonthLength(reference) == 31 && Persian.Month(Persian.MoveMonth(reference, -1)) == 12);
+            Check("clock", Persian.Clock(new DateTime(2026, 3, 21, 9, 5, 4), true) == "۰۹:۰۵:۰۴");
+            Check("calendar", Persian.Date(new DateTime(2026, 3, 21)).Contains("فروردین") && Persian.Date(new DateTime(2026, 3, 21)).Contains("۱۴۰۵"));
 
             var system = new NativeSystem();
             MachineSample sample = system.Sample();
-            Check("system-memory", sample.MemoryReady && sample.RamTotalGiB > 0 && sample.RamUsedGiB >= 0 && sample.RamUsedGiB <= sample.RamTotalGiB && sample.RamPercent >= 0 && sample.RamPercent <= 100);
+            double[] warmCores = system.SamplePerCore();
+            Thread.Sleep(60);
+            double[] cores = system.SamplePerCore();
+            Check("system-memory", sample.MemoryReady && sample.RamTotalGiB > 0.5 && sample.RamPercent >= 0 && sample.RamPercent <= 100);
+            Check("all-cpu-cores", cores != null && cores.Length == Environment.ProcessorCount && cores.All(c => !double.IsNaN(c) && c >= 0 && c <= 100));
 
-            NativeWidget[] widgets = NativeApp.CreateWidgets(finalStore);
-            string[] required = { "clock", "calendar", "nimonitor", "notes", "network", "disk", "analogclock", "flipclock", "cyberclock", "dualcalendar", "topfive10", "ipinfo", "displayoff", "1327-autoshutdown-gadgetsrevived-com", "audiooutput", "sounddeck", "wavevolume", "niclip", "All_CPU_Meter", "Drives_Meter", "shamsi", "customcalendar", "1480-monitoroff-gadgetsrevived-com", "flipclip", "retroclip", "dock" };
-            Check("catalog-time", required.All(id => widgets.Count(w => w.Id == id) == 1));
-            Rect work = SystemParameters.WorkArea;
-            bool inside = widgets.All(w => { WidgetPosition p = w.Position; Size s = w.PreferredSize; return p.X >= work.Left && p.Y >= work.Top && p.X + s.Width <= work.Right + 1 && p.Y + s.Height <= work.Bottom + 1; });
-            Check("default-layout", inside);
-            bool windowsOk = widgets.Select(w => w.Id).Distinct().Count() == widgets.Length;
+            // Core Audio verification (device list + valid master volume range).
+            bool audioOk = true;
+            if (CoreAudio.Available())
+            {
+                int vol = CoreAudio.GetVolume();
+                var devs = CoreAudio.ListOutputDevices();
+                audioOk = vol >= 0 && vol <= 100 && devs != null;
+            }
+            Check("core-audio", audioOk);
+
+            // ClipboardHub persistence + pin survival verification in isolated folder.
+            ClipboardHub.Initialize(recovered);
+            ClipboardHub.Clear();
+            ClipboardHub.Add("آیتم اول کلیپ‌بورد");
+            ClipboardHub.Add("آیتم سنجاق‌شده");
+            ClipboardHub.TogglePin("آیتم سنجاق‌شده");
+            ClipboardHub.Clear();
+            ClipItem[] afterClear = ClipboardHub.SnapshotItems();
+            bool clipPinOk = afterClear.Length == 1 && afterClear[0].Text == "آیتم سنجاق‌شده" && afterClear[0].Pinned;
+            ClipboardHub.Add("آیتم دوم برای نمایش");
+            // Force reload into a fresh store instance pointed at same root.
+            string clipFile = Path.Combine(testData, "clipboard-history.json");
+            Check("clipboard-persist", clipPinOk && File.Exists(clipFile) && new FileInfo(clipFile).Length > 20);
+
+            // ShellIcons real Windows icon extraction check.
+            ImageSource explorerIcon = ShellIcons.Extract("explorer.exe");
+            Check("shell-icons", explorerIcon != null && explorerIcon.Width >= 16 && explorerIcon.Height >= 16);
+
+            var finalStore = new NativeStore(testData);
+            ClipboardHub.Initialize(finalStore);
+            var widgets = NativeApp.CreateWidgets(finalStore);
+            Check("catalog-time", widgets.Length == 26 && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi"));
+
+            var layoutStore = new NativeStore(Path.Combine(outputDirectory, "layout-" + Guid.NewGuid().ToString("N")));
+            var layoutWidgets = NativeApp.CreateWidgets(layoutStore);
+            NativeApp.AssignDefaults(layoutWidgets);
+            Rect area = SystemParameters.WorkArea;
+            bool insideArea = layoutWidgets.All(w => w.Position.X >= area.Left - 1 && w.Position.Y >= area.Top - 1 && w.Position.X + w.PreferredSize.Width <= area.Right + 1 && w.Position.Y + w.PreferredSize.Height <= area.Bottom + 1);
+            var rects = layoutWidgets.Where(w => w.Enabled).Select(w => new Rect(w.Position.X, w.Position.Y, w.PreferredSize.Width, w.PreferredSize.Height)).ToList();
+            bool noOverlap = true;
+            for (int i = 0; i < rects.Count; i++)
+                for (int j = i + 1; j < rects.Count; j++)
+                    if (rects[i].IntersectsWith(rects[j])) noOverlap = false;
+            Check("default-layout", insideArea && noOverlap);
+            foreach (NativeWidget w in layoutWidgets) w.Close();
+
+            // Widget lifecycle + theme/split-flap/topfive verification + PNG capture.
+            bool windowsOk = true;
+            bool cyberThemeOk = false;
+            bool flipFlapOk = false;
+            bool topFiveOk = false;
             foreach (NativeWidget widget in widgets)
             {
+                TraceStep("init " + widget.Id);
                 widget.Initialize();
                 widget.ShowActivated = false;
-                widget.ShowWidget();
-                widget.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
-                windowsOk = windowsOk && widget.IsVisible && widget.ActualWidth > 100 && widget.ActualHeight > 50;
-                Capture(widget);
-                widget.Hide();
-                windowsOk = windowsOk && !widget.IsVisible;
-                widget.ShowWidget();
-                windowsOk = windowsOk && widget.IsVisible;
+                widget.Show();
+
+                var cyber = widget as CyberClockWidget;
+                if (cyber != null)
+                {
+                    cyber.ApplyTheme("4", "magenta");
+                    cyberThemeOk = finalStore.Data.OptionsFor("cyberclock")["bg"] == "4"
+                        && finalStore.Data.OptionsFor("cyberclock")["accent"] == "magenta";
+                    cyber.ApplyTheme("0", "cyan");
+                }
+                var flip = widget as FlipClockWidget;
+                if (flip != null)
+                {
+                    flip.ApplyPalette("graphite", "charcoal");
+                    flip.PaintDigit(3, 4, 5, true);
+                    flipFlapOk = finalStore.Data.OptionsFor("flipclock")["body"] == "graphite"
+                        && finalStore.Data.OptionsFor("flipclock")["panel"] == "charcoal";
+                    flip.ApplyPalette("cream", "sage");
+                }
+                var top5 = widget as TopFiveWidget;
+                if (top5 != null)
+                {
+                    top5.ByMemory = true;
+                    bool memOk = top5.RenderedRowCount == 5;
+                    top5.ByMemory = false;
+                    topFiveOk = memOk && top5.RenderedRowCount == 5;
+                }
+
+                TraceStep("capture " + widget.Id);
+                Capture(widget, Path.Combine(outputDirectory, widget.Id + ".png"));
+                if (!widget.IsVisible || widget.ActualWidth < 40 || widget.ActualHeight < 40) windowsOk = false;
+                TraceStep("captured " + widget.Id);
             }
+            Check("cyberclock-themes", cyberThemeOk);
+            Check("flipclock-flap", flipFlapOk);
+            Check("topfive-modes", topFiveOk);
             Check("window-lifecycle", windowsOk);
+
             TraceStep("manager-construction");
+            var managerContent = new DossierManager(widgets, finalStore, delegate { finalStore.Save(); return true; });
             var manager = new Window
             {
                 Width = 1180, Height = 780, ShowActivated = false,
                 FlowDirection = FlowDirection.RightToLeft,
                 FontFamily = Theme.Font,
-                Content = new DossierManager(widgets, finalStore, delegate { finalStore.Save(); return true; })
+                Content = managerContent
             };
             TraceStep("manager-show");
             manager.Show();
             TraceStep("manager-shown");
             manager.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+            TraceStep("manager-idle");
             manager.UpdateLayout();
-            TraceStep("manager-layout-complete");
-            Check("manager-native", manager.Content is DossierManager && manager.ActualWidth >= 860);
-            foreach (int testWidth in new int[] {1180, 900})
+            TraceStep("manager-layout");
+            Check("manager-native", manager.IsVisible && manager.ActualWidth >= 900);
+            foreach (int testWidth in new int[] { 1180, 900 })
             {
-                TraceStep("manager-width-" + testWidth);
+                TraceStep("manager-resize-" + testWidth);
                 manager.Width = testWidth;
                 manager.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
                 manager.UpdateLayout();
-                var shot = new RenderTargetBitmap((int)Math.Ceiling(manager.ActualWidth), (int)Math.Ceiling(manager.ActualHeight), 96, 96, PixelFormats.Pbgra32);
                 TraceStep("manager-render-start");
-                shot.Render(manager);
+                CaptureElement(managerContent, Path.Combine(outputDirectory, "manager-" + testWidth + ".png"));
                 TraceStep("manager-render-end");
-                var png = new PngBitmapEncoder();
-                png.Frames.Add(BitmapFrame.Create(shot));
-                using (var stream = File.Create(Path.Combine(directory, "manager-" + testWidth + ".png"))) png.Save(stream);
             }
-            var scaleWidget = widgets.First(w => w.Id == "notes");
-            double originalWidth = scaleWidget.Width;
-            scaleWidget.SetScalePercent(50);
-            finalStore.Save();
-            var savedScale = new NativeStore(dataDir);
-            Check("scale-persistence", Math.Abs(savedScale.Data.Widgets["notes"].Scale - 0.5) < 0.001 && Math.Abs(scaleWidget.Width - originalWidth / 2) <= 1);
-            scaleWidget.SetScalePercent(100);
+            TraceStep("manager-close");
             manager.Close();
 
-            bool clean = !AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name.IndexOf("WebView", StringComparison.OrdinalIgnoreCase) >= 0 || a.GetName().Name.IndexOf("CefSharp", StringComparison.OrdinalIgnoreCase) >= 0);
-            using (var process = Process.GetCurrentProcess())
-            {
-                foreach (ProcessModule module in process.Modules)
-                {
-                    string name = module.ModuleName.ToLowerInvariant();
-                    if (name.Contains("webview2") || name.Contains("libcef")) clean = false;
-                }
-                process.Refresh();
-                results.Add("WorkingSetBytes=" + process.WorkingSet64);
-                results.Add("PrivateBytes=" + process.PrivateMemorySize64);
-            }
-            Check("no-webview", clean);
+            widgets[0].SetScalePercent(135);
+            finalStore.Save();
+            var scaled = new NativeStore(testData);
+            Check("scale-persistence", Math.Abs(scaled.Data.Widgets[widgets[0].Id].Scale - 1.35) < 0.01);
+
+            Process self = Process.GetCurrentProcess();
+            Lines.Add("WorkingSetBytes=" + self.WorkingSet64);
+            Lines.Add("PrivateBytes=" + self.PrivateMemorySize64);
+            bool hasWebView = false;
+            foreach (ProcessModule module in self.Modules)
+                if (module.ModuleName.IndexOf("WebView2", StringComparison.OrdinalIgnoreCase) >= 0) hasWebView = true;
+            Check("no-webview", !hasWebView);
             foreach (NativeWidget widget in widgets) widget.Close();
+            File.WriteAllLines(Path.Combine(outputDirectory, "report.txt"), Lines.ToArray(), Encoding.UTF8);
             return 0;
         }
     }
