@@ -4,12 +4,14 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
@@ -887,6 +889,22 @@ namespace NiHubNative
         const string Folder = "MagneticDock.gadget";
         const double MaxScale = 1.52;
         const double Sigma = 1.15;
+        public const int HoldDurationMs = 2000;
+        const double HoldRingDelayMs = 180.0;
+        const double MaxClickMs = 550.0;
+        const double HoldJitterPx = 10.0;
+        const double TrashMarginPx = 32.0;
+
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TRANSPARENT = 0x00000020;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+        const int WS_EX_NOACTIVATE = 0x08000000;
+
+        [DllImport("user32.dll")]
+        static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
         static readonly Brush HitCatchBrush = CreateHitCatchBrush();
         static Brush CreateHitCatchBrush() { var b = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); b.Freeze(); return b; }
 
@@ -941,13 +959,47 @@ namespace NiHubNative
         double[] extraWidthsBuf = new double[16];
         double[] targetShiftXBuf = new double[16];
 
-        // Drag-to-reorder / drag-outside-to-delete state
+        // 2-second hold-to-pick -> drag-to-reorder / drag-outside-to-delete state
+        int holdIdx = -1;
+        long holdStartTicks;
+        Point holdStartPt;
+        Point lastPointerPt;
+        bool holdCancelled;
+        bool simulatedInteraction;
+        bool suppressLostCapture;
+        double holdProgress;
         int dragIdx = -1;
-        Point dragStartPt;
         bool dragActive;
+        List<DockItem> preDragSnapshot;
+
+        // Visual hold-progress ring (pure vector Path arc, 0% CPU when hidden)
+        Canvas holdRingHost;
+        Ellipse holdRingTrack;
+        System.Windows.Shapes.Path holdRingArc;
+
+        // Floating click-through ghost window (carries picked icon freely outside dock bounds onto desktop)
+        Window ghostWin;
+        Border ghostFrame;
+        Border ghostDeleteBadge;
+        ScaleTransform ghostScale;
 
         // Cached Start Menu apps (loaded once off UI thread)
         static List<KeyValuePair<string, string>> cachedStartApps;
+
+        public int ItemCount { get { return EnsureItems().Count; } }
+        public string[] ItemLabels { get { return EnsureItems().Select(x => x.Label).ToArray(); } }
+        public bool IsHolding { get { return holdIdx >= 0; } }
+        public bool IsDragActive { get { return dragActive; } }
+        public bool IsTrashMode { get { return trashMode; } }
+        public bool HasActiveGhostWindow { get { return ghostWin != null; } }
+        public double HoldProgress { get { return holdProgress; } }
+        public double IconLayerWidth { get { return iconLayer != null ? iconLayer.Width : BaseSize.Width; } }
+        public double IconLayerHeight { get { return iconLayer != null ? iconLayer.Height : BaseSize.Height; } }
+        public Point GetSlotCenterForTest(int index)
+        {
+            if (index < 0 || index >= slots.Count) return new Point(BarPadX + IconSize * 0.5, LiftHead + BarHeight * 0.5);
+            return new Point(slots[index].BaseCenterX, LiftHead + BarHeight * 0.5);
+        }
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string ThKey { get { return GadgetAssets.Opt(Opts, "theme", "glass"); } }
@@ -970,12 +1022,13 @@ namespace NiHubNative
         double CellStride { get { return IconSize + Math.Max(8, Math.Round(IconSize * 0.22)); } }
         double BarPadX { get { return Math.Max(14, Math.Round(IconSize * 0.42)); } }
         double BarHeight { get { return IconSize + 18; } }
+        double LiftHead { get { return Math.Round(IconSize * 0.56); } }
         double TopHeadroom { get { return Math.Round(IconSize * (MaxScale - 1.0)) + 34; } }
 
         Size ComputeSize()
         {
-            int count = Math.Max(1, VisibleItems().Count);
-            double w = count * CellStride + BarPadX * 2 + 24;
+            int count = VisibleItems().Count;
+            double w = count > 0 ? (count * CellStride + BarPadX * 2 + 24) : 240;
             double h = BarHeight + TopHeadroom + 10;
             return new Size(Math.Max(220, w), Math.Max(92, h));
         }
@@ -987,10 +1040,12 @@ namespace NiHubNative
 
             // 1. Primary: exact legacy MagneticDock JSON array Opts["items"]
             string json = GadgetAssets.Opt(Opts, "items", "");
+            bool explicitlyEmpty = Opts.ContainsKey("items") && (json ?? "").Trim() == "[]";
             if (!String.IsNullOrEmpty(json))
             {
                 items = ParseItemsJson(json);
             }
+            if (explicitlyEmpty) return items;
 
             // 2. Fallback: legacy native pipe-delimited Opts["dock_entries"]
             if (items.Count == 0)
@@ -1221,16 +1276,37 @@ namespace NiHubNative
             iconLayer.MouseMove += OnDockMouseMove;
             iconLayer.MouseLeave += delegate
             {
-                if (dragActive) return;
+                if (dragActive || holdIdx >= 0) return;
                 pointerInside = false;
                 pointerX = -9999;
                 HideTip();
                 StartAnim(); // smoothly ease icons back to 1.0, then auto-unsubscribe!
             };
             iconLayer.MouseLeftButtonUp += OnDockMouseUp;
+            iconLayer.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (dragActive || holdIdx >= 0)
+                {
+                    CancelIconInteraction();
+                    e.Handled = true;
+                }
+            };
+            iconLayer.LostMouseCapture += delegate
+            {
+                if (suppressLostCapture || simulatedInteraction) return;
+                if (dragActive || holdIdx >= 0) CancelIconInteraction();
+            };
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape && (dragActive || holdIdx >= 0))
+                {
+                    CancelIconInteraction();
+                    e.Handled = true;
+                }
+            };
 
-            Closed += delegate { StopAnim(); };
-            IsVisibleChanged += delegate { if (!IsVisible) StopAnim(); };
+            Closed += delegate { CloseGhostWindow(); StopAnim(); };
+            IsVisibleChanged += delegate { if (!IsVisible) { CancelIconInteraction(); StopAnim(); } };
 
             ApplyBarSkin();
             RebuildIcons();
@@ -1251,59 +1327,204 @@ namespace NiHubNative
             CompositionTarget.Rendering -= OnRenderFrame;
         }
 
-        void OnDockMouseMove(object sender, MouseEventArgs e)
+        bool IsOutsideBar(Point pt)
         {
-            Point pt = e.GetPosition(iconLayer);
+            if (iconLayer == null) return false;
+            double topTrash = LiftHead - Math.Max(38.0, IconSize * 0.85);
+            return pt.Y < topTrash
+                || pt.Y > iconLayer.Height + TrashMarginPx
+                || pt.X < -TrashMarginPx
+                || pt.X > iconLayer.Width + TrashMarginPx;
+        }
+
+        public void BeginIconHold(int slotIndex, Point pt)
+        {
+            BeginIconHoldCore(slotIndex, pt, false);
+        }
+
+        public void BeginIconHoldForTest(int slotIndex, Point pt)
+        {
+            BeginIconHoldCore(slotIndex, pt, true);
+        }
+
+        void BeginIconHoldCore(int slotIndex, Point pt, bool simulated)
+        {
+            if (slotIndex < 0 || slotIndex >= slots.Count) return;
+            CancelIconInteraction();
+            simulatedInteraction = simulated;
+            holdIdx = slotIndex;
+            holdStartTicks = Stopwatch.GetTimestamp();
+            holdStartPt = pt;
+            lastPointerPt = pt;
+            holdCancelled = false;
+            holdProgress = 0.0;
+            dragIdx = -1;
+            dragActive = false;
+            trashMode = false;
+            pointerInside = true;
+            pointerX = pt.X;
+            if (!simulated && iconLayer != null && IsLoaded && !iconLayer.IsMouseCaptured)
+                iconLayer.CaptureMouse();
+            StartAnim();
+        }
+
+        public void TickHoldAt(double elapsedMs)
+        {
+            TickHoldInternal(elapsedMs, true);
+        }
+
+        void TickHoldInternal(double elapsedMs, bool syncStartClock)
+        {
+            if (holdIdx < 0 || dragActive) return;
+            if (holdIdx >= slots.Count) { CancelIconInteraction(); return; }
+            if (syncStartClock)
+                holdStartTicks = Stopwatch.GetTimestamp() - (long)(elapsedMs * Stopwatch.Frequency / 1000.0);
+
+            if (elapsedMs >= HoldDurationMs)
+            {
+                holdProgress = 1.0;
+                ActivateDragPickup();
+                return;
+            }
+
+            if (elapsedMs > HoldRingDelayMs)
+            {
+                holdProgress = Math.Max(0.0, Math.Min(1.0, (elapsedMs - HoldRingDelayMs) / (HoldDurationMs - HoldRingDelayMs)));
+                UpdateHoldRingVisual(holdIdx, holdProgress);
+                ShowTip(L10n.T("نگه دارید برای جابه‌جایی / حذف…", "Hold to move or remove…"), slots[holdIdx].BaseCenterX);
+            }
+            else
+            {
+                holdProgress = 0.0;
+                HideHoldRing();
+            }
+        }
+
+        void ActivateDragPickup()
+        {
+            if (holdIdx < 0 || holdIdx >= slots.Count) return;
+            dragIdx = holdIdx;
+            holdIdx = -1;
+            holdProgress = 0.0;
+            dragActive = true;
+            trashMode = false;
+            HideHoldRing();
+
+            preDragSnapshot = new List<DockItem>(EnsureItems());
+
+            for (int i = 0; i < slots.Count; i++)
+                slots[i].HitHost.Opacity = (i == dragIdx) ? 0.22 : 1.0;
+
+            if (iconLayer != null) iconLayer.Cursor = Cursors.SizeAll;
+            CreateGhostWindow(slots[dragIdx], lastPointerPt);
+            ApplyBarSkin();
+            ShowTip(L10n.T("جابه‌جا کنید یا بیرون بیندازید", "Drag to reorder • Drag out to remove"), slots[dragIdx].BaseCenterX);
+            StartAnim();
+        }
+
+        public void MoveIconPointer(Point pt)
+        {
+            lastPointerPt = pt;
             pointerInside = true;
             pointerX = pt.X;
             StartAnim();
 
-            if (dragIdx >= 0 && e.LeftButton == MouseButtonState.Pressed)
+            if (holdIdx >= 0 && !dragActive)
             {
-                Vector delta = pt - dragStartPt;
-                if (!dragActive && (Math.Abs(delta.X) > 6 || Math.Abs(delta.Y) > 6))
+                Vector delta = pt - holdStartPt;
+                if (Math.Abs(delta.X) > HoldJitterPx || Math.Abs(delta.Y) > HoldJitterPx)
                 {
-                    dragActive = true;
-                    iconLayer.CaptureMouse();
-                }
-                if (dragActive)
-                {
-                    // Drag > 36px away vertically => trash mode ("رها کن تا حذف شود")
-                    bool outside = pt.Y < -36 || pt.Y > iconLayer.Height + 36;
-                    if (outside != trashMode)
-                    {
-                        trashMode = outside;
-                        ApplyBarSkin();
-                    }
-                    if (trashMode)
-                    {
-                        ShowTip("رها کن تا حذف شود", Math.Max(20, Math.Min(iconLayer.Width - 60, pt.X)));
-                    }
-                    else
-                    {
-                        // Live horizontal swap IN-PLACE (ZERO RebuildIcons, ZERO re-extraction!)
-                        int targetIdx = (int)Math.Floor((pt.X - BarPadX) / CellStride);
-                        targetIdx = Math.Max(0, Math.Min(slots.Count - 1, targetIdx));
-                        if (targetIdx != dragIdx && targetIdx >= 0 && targetIdx < items.Count && dragIdx < items.Count && targetIdx < slots.Count && dragIdx < slots.Count)
-                        {
-                            var moved = items[dragIdx];
-                            items.RemoveAt(dragIdx);
-                            items.Insert(targetIdx, moved);
-                            var movedSlot = slots[dragIdx];
-                            slots.RemoveAt(dragIdx);
-                            slots.Insert(targetIdx, movedSlot);
-                            dragIdx = targetIdx;
-                            RelayoutSlotPositions();
-                            SaveItems();
-                        }
-                        if (dragIdx >= 0 && dragIdx < slots.Count)
-                            ShowTip(slots[dragIdx].Item.Label, slots[dragIdx].BaseCenterX);
-                    }
+                    holdCancelled = true;
+                    holdIdx = -1;
+                    holdProgress = 0.0;
+                    HideHoldRing();
+                    HideTip();
+                    if (iconLayer != null && iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
                 }
                 return;
             }
 
-            // Update tooltip without ANY Measure() call!
+            if (dragActive && dragIdx >= 0)
+            {
+                if (Keyboard.IsKeyDown(Key.Escape))
+                {
+                    CancelIconInteraction();
+                    return;
+                }
+
+                PositionGhostWindow(pt);
+                bool outside = IsOutsideBar(pt);
+                if (outside != trashMode)
+                {
+                    trashMode = outside;
+                    ApplyBarSkin();
+                    UpdateGhostTrashVisual(trashMode);
+                    for (int i = 0; i < slots.Count; i++)
+                        slots[i].HitHost.Opacity = (i == dragIdx) ? 0.16 : (trashMode ? 0.45 : 1.0);
+                }
+
+                if (trashMode)
+                {
+                    double clampedX = Math.Max(20, Math.Min((iconLayer != null ? iconLayer.Width : 200) - 60, pt.X));
+                    ShowTip(L10n.T("رها کن تا حذف شود", "Release to remove"), clampedX);
+                }
+                else
+                {
+                    // Smooth live horizontal reorder IN-PLACE (neighbors glide via TranslateTransform!)
+                    int targetIdx = (int)Math.Floor((pt.X - BarPadX) / CellStride);
+                    targetIdx = Math.Max(0, Math.Min(slots.Count - 1, targetIdx));
+                    if (targetIdx != dragIdx && targetIdx >= 0 && targetIdx < slots.Count && dragIdx < slots.Count)
+                    {
+                        var all = EnsureItems();
+                        var movedSlot = slots[dragIdx];
+                        var targetSlot = slots[targetIdx];
+                        int itemFrom = all.IndexOf(movedSlot.Item);
+                        int itemTo = all.IndexOf(targetSlot.Item);
+
+                        double[] oldLefts = new double[slots.Count];
+                        for (int k = 0; k < slots.Count; k++) oldLefts[k] = Canvas.GetLeft(slots[k].HitHost);
+                        var slotOrderBefore = new List<SlotVisual>(slots);
+
+                        if (itemFrom >= 0 && itemTo >= 0 && itemFrom != itemTo)
+                        {
+                            var movedItem = all[itemFrom];
+                            all.RemoveAt(itemFrom);
+                            all.Insert(itemTo, movedItem);
+                        }
+                        slots.RemoveAt(dragIdx);
+                        slots.Insert(targetIdx, movedSlot);
+                        dragIdx = targetIdx;
+
+                        RelayoutSlotPositions();
+
+                        // Inject inverse offset into displaced neighbors so OnRenderFrame glides them smoothly into place
+                        for (int k = 0; k < slots.Count; k++)
+                        {
+                            var sl = slots[k];
+                            if (k == dragIdx) { sl.CurShiftX = 0; sl.Translate.X = 0; continue; }
+                            int prevPos = slotOrderBefore.IndexOf(sl);
+                            if (prevPos >= 0)
+                            {
+                                double newLeft = Canvas.GetLeft(sl.HitHost);
+                                double dx = oldLefts[prevPos] - newLeft;
+                                if (Math.Abs(dx) > 0.5)
+                                {
+                                    sl.CurShiftX += dx;
+                                    sl.Translate.X = sl.CurShiftX;
+                                }
+                            }
+                        }
+
+                        SaveItems();
+                        StartAnim();
+                    }
+                    if (dragIdx >= 0 && dragIdx < slots.Count)
+                        ShowTip(slots[dragIdx].Item.Label, slots[dragIdx].BaseCenterX);
+                }
+                return;
+            }
+
+            // Hover tooltip (ZERO Measure() layout pass!)
             if (ShowLabels && slots.Count > 0)
             {
                 int nearest = -1;
@@ -1328,29 +1549,360 @@ namespace NiHubNative
             }
         }
 
-        void OnDockMouseUp(object sender, MouseButtonEventArgs e)
+        public void EndIconInteraction(Point pt, bool suppressLaunchForTest)
         {
-            if (dragIdx < 0) return;
-            int idx = dragIdx;
+            if (dragActive)
+            {
+                int idx = dragIdx;
+                bool doDelete = trashMode || IsOutsideBar(pt);
+                DockItem pickedItem = (idx >= 0 && idx < slots.Count) ? slots[idx].Item : null;
+
+                dragIdx = -1;
+                dragActive = false;
+                trashMode = false;
+                simulatedInteraction = false;
+                preDragSnapshot = null;
+                CloseGhostWindow();
+                if (iconLayer != null)
+                {
+                    iconLayer.Cursor = Cursors.Arrow;
+                    if (iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
+                }
+                for (int i = 0; i < slots.Count; i++) slots[i].HitHost.Opacity = 1.0;
+                ApplyBarSkin();
+                HideTip();
+
+                if (doDelete && pickedItem != null)
+                {
+                    var all = EnsureItems();
+                    int pos = all.IndexOf(pickedItem);
+                    if (pos >= 0)
+                    {
+                        all.RemoveAt(pos);
+                        SaveItems();
+                        RebuildIcons();
+                        ApplyScale();
+                    }
+                }
+                else
+                {
+                    SaveItems();
+                }
+                StartAnim();
+                return;
+            }
+
+            if (holdIdx >= 0)
+            {
+                int clickedIdx = holdIdx;
+                double elapsedMs = (double)(Stopwatch.GetTimestamp() - holdStartTicks) * 1000.0 / Stopwatch.Frequency;
+                bool cancelled = holdCancelled;
+                Vector delta = pt - holdStartPt;
+
+                holdIdx = -1;
+                holdProgress = 0.0;
+                holdCancelled = false;
+                HideHoldRing();
+                HideTip();
+                if (iconLayer != null && iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
+                StartAnim();
+
+                if (!suppressLaunchForTest
+                    && !cancelled
+                    && elapsedMs < MaxClickMs
+                    && Math.Abs(delta.X) <= HoldJitterPx
+                    && Math.Abs(delta.Y) <= HoldJitterPx
+                    && clickedIdx >= 0 && clickedIdx < slots.Count)
+                {
+                    LaunchTarget(slots[clickedIdx].Item.Target);
+                }
+                return;
+            }
+
+            if (iconLayer != null && iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
+        }
+
+        public void CancelIconInteraction()
+        {
             bool wasDrag = dragActive;
-            bool doDelete = trashMode;
+            List<DockItem> restore = preDragSnapshot;
+            holdIdx = -1;
+            holdProgress = 0.0;
+            holdCancelled = false;
             dragIdx = -1;
             dragActive = false;
             trashMode = false;
-            if (iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
-            ApplyBarSkin();
+            simulatedInteraction = false;
+            preDragSnapshot = null;
+
+            HideHoldRing();
+            CloseGhostWindow();
+            if (iconLayer != null)
+            {
+                iconLayer.Cursor = Cursors.Arrow;
+                if (iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
+            }
             HideTip();
 
-            if (wasDrag)
+            if (wasDrag && restore != null)
             {
-                e.Handled = true;
-                if (doDelete && idx >= 0 && idx < items.Count)
+                items = new List<DockItem>(restore);
+                SaveItems();
+                RebuildIcons();
+                ApplyScale();
+            }
+            else
+            {
+                for (int i = 0; i < slots.Count; i++) slots[i].HitHost.Opacity = 1.0;
+                ApplyBarSkin();
+            }
+            StartAnim();
+        }
+
+        void OnDockMouseMove(object sender, MouseEventArgs e)
+        {
+            Point pt = e.GetPosition(iconLayer);
+            if ((holdIdx >= 0 || dragActive) && e.LeftButton != MouseButtonState.Pressed)
+            {
+                EndIconInteraction(pt, false);
+                return;
+            }
+            MoveIconPointer(pt);
+        }
+
+        void OnDockMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (holdIdx < 0 && !dragActive) return;
+            Point pt = e.GetPosition(iconLayer);
+            e.Handled = true;
+            EndIconInteraction(pt, false);
+        }
+
+        void EnsureHoldRingVisual()
+        {
+            if (iconLayer == null) return;
+            if (holdRingHost != null && iconLayer.Children.Contains(holdRingHost)) return;
+            holdRingHost = new Canvas { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+            Panel.SetZIndex(holdRingHost, 900);
+            holdRingTrack = new Ellipse { StrokeThickness = 2.6, Fill = Brushes.Transparent };
+            holdRingArc = new System.Windows.Shapes.Path
+            {
+                StrokeThickness = 2.8,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Fill = Brushes.Transparent
+            };
+            holdRingHost.Children.Add(holdRingTrack);
+            holdRingHost.Children.Add(holdRingArc);
+            iconLayer.Children.Add(holdRingHost);
+        }
+
+        void UpdateHoldRingVisual(int slotIndex, double progress)
+        {
+            if (iconLayer == null || slotIndex < 0 || slotIndex >= slots.Count) return;
+            EnsureHoldRingVisual();
+            var sl = slots[slotIndex];
+            double sz = IconSize;
+            double sc = Math.Max(1.0, sl.CurScale);
+            double visSz = sz * sc;
+            double d = visSz + 10.0;
+            double r = d * 0.5 - 2.0;
+            double cx = d * 0.5;
+            double cy = d * 0.5;
+            double top = LiftHead + (BarHeight - sz) * 0.5;
+            double visCenterY = top + sz * 0.88 - 0.38 * visSz + sl.CurLift;
+
+            holdRingHost.Width = d;
+            holdRingHost.Height = d;
+            Canvas.SetLeft(holdRingHost, sl.BaseCenterX + sl.CurShiftX - d * 0.5);
+            Canvas.SetTop(holdRingHost, Math.Max(2.0, visCenterY - d * 0.5));
+
+            holdRingTrack.Width = r * 2;
+            holdRingTrack.Height = r * 2;
+            Canvas.SetLeft(holdRingTrack, cx - r);
+            Canvas.SetTop(holdRingTrack, cy - r);
+            bool light = ThKey == "light";
+            holdRingTrack.Stroke = light ? Theme.Brush(Color.FromArgb(46, 15, 23, 42)) : Theme.Brush(Color.FromArgb(64, 255, 255, 255));
+            holdRingArc.Stroke = light ? GadgetAssets.HexBrush("#0284c7") : GadgetAssets.HexBrush("#38bdf8");
+
+            double clamped = Math.Max(0.015, Math.Min(0.999, progress));
+            double startRad = -Math.PI * 0.5;
+            double endRad = startRad + clamped * Math.PI * 2.0;
+            Point p0 = new Point(cx + r * Math.Cos(startRad), cy + r * Math.Sin(startRad));
+            Point p1 = new Point(cx + r * Math.Cos(endRad), cy + r * Math.Sin(endRad));
+            bool largeArc = clamped > 0.5;
+
+            var geo = new StreamGeometry();
+            using (var gctx = geo.Open())
+            {
+                gctx.BeginFigure(p0, false, false);
+                gctx.ArcTo(p1, new Size(r, r), 0, largeArc, SweepDirection.Clockwise, true, false);
+            }
+            geo.Freeze();
+            holdRingArc.Data = geo;
+            if (holdRingHost.Visibility != Visibility.Visible) holdRingHost.Visibility = Visibility.Visible;
+        }
+
+        void HideHoldRing()
+        {
+            if (holdRingHost != null && holdRingHost.Visibility != Visibility.Collapsed)
+                holdRingHost.Visibility = Visibility.Collapsed;
+        }
+
+        void CreateGhostWindow(SlotVisual sl, Point pt)
+        {
+            CloseGhostWindow();
+            if (!IsLoaded || PresentationSource.FromVisual(this) == null || sl == null) return;
+            try
+            {
+                double scaleFactor = Position != null && Position.Scale > 0.2 ? Position.Scale : 1.0;
+                double sz = Math.Round(IconSize * scaleFactor);
+                double winSize = Math.Round(sz * 1.48) + 18;
+
+                var cell = new Grid { Width = sz, Height = sz };
+                if (sl.IconImg != null && sl.IconImg.Visibility == Visibility.Visible && sl.IconImg.Source != null)
                 {
-                    items.RemoveAt(idx);
-                    SaveItems();
-                    RebuildIcons();
-                    ApplyScale();
+                    var img = new Image { Source = sl.IconImg.Source, Width = sz, Height = sz, Stretch = Stretch.Uniform };
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    cell.Children.Add(img);
                 }
+                else
+                {
+                    cell.Children.Add(new TextBlock
+                    {
+                        Text = sl.EmojiTxt != null ? sl.EmojiTxt.Text : "?",
+                        FontFamily = new FontFamily("Segoe UI Emoji, Segoe UI"),
+                        FontSize = sz * 0.62,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Foreground = Brushes.White
+                    });
+                }
+
+                ghostScale = new ScaleTransform(1.16, 1.16);
+                ghostFrame = new Border
+                {
+                    Width = sz + 12,
+                    Height = sz + 12,
+                    CornerRadius = new CornerRadius(14),
+                    Background = Theme.Brush(Color.FromArgb(46, 56, 189, 248)),
+                    BorderBrush = Theme.Brush(Color.FromArgb(220, 56, 189, 248)),
+                    BorderThickness = new Thickness(2),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = ghostScale,
+                    Child = cell
+                };
+
+                ghostDeleteBadge = new Border
+                {
+                    Width = 22,
+                    Height = 22,
+                    CornerRadius = new CornerRadius(11),
+                    Background = GadgetAssets.HexBrush("#ef4444"),
+                    BorderBrush = Brushes.White,
+                    BorderThickness = new Thickness(1.5),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, 6, 6, 0),
+                    Visibility = Visibility.Collapsed,
+                    Child = new TextBlock
+                    {
+                        Text = "✕",
+                        FontFamily = new FontFamily("Segoe UI"),
+                        FontSize = 11,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = Brushes.White,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+
+                var gRoot = new Grid { Width = winSize, Height = winSize, Background = Brushes.Transparent };
+                gRoot.Children.Add(ghostFrame);
+                gRoot.Children.Add(ghostDeleteBadge);
+
+                ghostWin = new Window
+                {
+                    Width = winSize,
+                    Height = winSize,
+                    WindowStyle = WindowStyle.None,
+                    AllowsTransparency = true,
+                    Background = Brushes.Transparent,
+                    ShowInTaskbar = false,
+                    ShowActivated = false,
+                    Topmost = true,
+                    ResizeMode = ResizeMode.NoResize,
+                    IsHitTestVisible = false,
+                    Content = gRoot
+                };
+                ghostWin.SourceInitialized += delegate
+                {
+                    IntPtr hwnd = new WindowInteropHelper(ghostWin).Handle;
+                    if (hwnd != IntPtr.Zero)
+                    {
+                        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                        SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+                    }
+                };
+                PositionGhostWindow(pt);
+                bool hadCapture = iconLayer != null && iconLayer.IsMouseCaptured;
+                suppressLostCapture = true;
+                try
+                {
+                    ghostWin.Show();
+                    if (hadCapture && !simulatedInteraction && iconLayer != null && !iconLayer.IsMouseCaptured)
+                        iconLayer.CaptureMouse();
+                }
+                finally { suppressLostCapture = false; }
+            }
+            catch { CloseGhostWindow(); }
+        }
+
+        void PositionGhostWindow(Point ptInIconLayer)
+        {
+            if (ghostWin == null || iconLayer == null || !IsLoaded) return;
+            try
+            {
+                PresentationSource src = PresentationSource.FromVisual(this);
+                double invDpiX = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M11 : 1.0;
+                double invDpiY = (src != null && src.CompositionTarget != null) ? src.CompositionTarget.TransformFromDevice.M22 : 1.0;
+                Point screenPx = iconLayer.PointToScreen(ptInIconLayer);
+                ghostWin.Left = screenPx.X * invDpiX - ghostWin.Width * 0.5;
+                ghostWin.Top = screenPx.Y * invDpiY - ghostWin.Height * 0.5;
+            }
+            catch { }
+        }
+
+        void UpdateGhostTrashVisual(bool isTrash)
+        {
+            if (ghostFrame == null) return;
+            if (isTrash)
+            {
+                ghostFrame.Background = Theme.Brush(Color.FromArgb(68, 239, 68, 68));
+                ghostFrame.BorderBrush = Theme.Brush(Color.FromArgb(240, 248, 113, 113));
+                if (ghostScale != null) { ghostScale.ScaleX = 0.90; ghostScale.ScaleY = 0.90; }
+                if (ghostDeleteBadge != null) ghostDeleteBadge.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ghostFrame.Background = Theme.Brush(Color.FromArgb(46, 56, 189, 248));
+                ghostFrame.BorderBrush = Theme.Brush(Color.FromArgb(220, 56, 189, 248));
+                if (ghostScale != null) { ghostScale.ScaleX = 1.16; ghostScale.ScaleY = 1.16; }
+                if (ghostDeleteBadge != null) ghostDeleteBadge.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        void CloseGhostWindow()
+        {
+            if (ghostWin != null)
+            {
+                try { ghostWin.Close(); } catch { }
+                ghostWin = null;
+                ghostFrame = null;
+                ghostDeleteBadge = null;
+                ghostScale = null;
             }
         }
 
@@ -1407,10 +1959,24 @@ namespace NiHubNative
                 targetShiftXBuf = new double[count];
             }
 
+            // Advance 2-second hold timer live at 60 FPS (even if cursor is completely motionless!)
+            if (holdIdx >= 0 && !dragActive)
+            {
+                if (!simulatedInteraction && iconLayer != null && iconLayer.IsMouseCaptured && Mouse.LeftButton != MouseButtonState.Pressed)
+                {
+                    EndIconInteraction(lastPointerPt, false);
+                }
+                else
+                {
+                    double elapsedMs = (double)(nowTicks - holdStartTicks) * 1000.0 / Stopwatch.Frequency;
+                    TickHoldInternal(elapsedMs, false);
+                }
+            }
+
             double stride = CellStride;
             double sz = IconSize;
             double range = Math.Max(110.0, stride * 2.35);
-            bool settled = true;
+            bool settled = (holdIdx < 0);
 
             // Cosine-weighted magnetic bell curve (matches MagneticDock feel!)
             for (int i = 0; i < count; i++)
@@ -1425,7 +1991,7 @@ namespace NiHubNative
                         tScale = 1.0 + (MaxScale - 1.0) * (0.5 + 0.5 * Math.Cos(Math.PI * (1.0 - k))) * k;
                     }
                 }
-                if (dragIdx == i && !dragActive) tScale *= 0.94;
+                if (holdIdx == i && !dragActive) tScale *= 0.94;
                 targetScalesBuf[i] = tScale;
                 extraWidthsBuf[i] = (tScale - 1.0) * sz * 0.22;
                 targetShiftXBuf[i] = 0;
@@ -1583,19 +2149,40 @@ namespace NiHubNative
             if (iconLayer == null) return;
             iconLayer.Children.Clear();
             slots.Clear();
+            holdRingHost = null;
+            holdRingTrack = null;
+            holdRingArc = null;
 
             var vis = VisibleItems();
             double sz = IconSize;
             double stride = CellStride;
             double padX = BarPadX;
-            double barW = vis.Count * stride + padX * 2;
-            double liftHead = Math.Round(sz * 0.56);
+            double barW = vis.Count > 0 ? (vis.Count * stride + padX * 2) : 216;
+            double liftHead = LiftHead;
 
             barPill.Width = barW;
             barPill.Height = BarHeight;
             barPill.CornerRadius = new CornerRadius(Math.Min(22, Math.Max(12, BarHeight * 0.28)));
             iconLayer.Width = barW;
             iconLayer.Height = BarHeight + liftHead;
+
+            if (vis.Count == 0)
+            {
+                var emptyTxt = new TextBlock
+                {
+                    Text = L10n.T("فایل یا میانبر را اینجا بکشید", "Drop shortcuts here"),
+                    FontFamily = L10n.UiFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = ThKey == "light" ? Theme.Brush(Color.FromArgb(165, 15, 23, 42)) : Theme.Brush(Color.FromArgb(185, 255, 255, 255)),
+                    TextAlignment = TextAlignment.Center,
+                    Width = barW
+                };
+                Canvas.SetLeft(emptyTxt, 0);
+                Canvas.SetTop(emptyTxt, liftHead + (BarHeight - 18) * 0.5);
+                iconLayer.Children.Add(emptyTxt);
+                return;
+            }
 
             for (int i = 0; i < vis.Count; i++)
             {
@@ -1681,20 +2268,13 @@ namespace NiHubNative
 
                 host.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
-                    e.Handled = true; // Prevent window DragMove when clicking/dragging an icon!
-                    dragIdx = slot.Index;
-                    dragActive = false;
-                    dragStartPt = e.GetPosition(iconLayer);
-                    StartAnim();
+                    e.Handled = true; // Prevent window DragMove when clicking/holding an icon!
+                    BeginIconHold(slot.Index, e.GetPosition(iconLayer));
                 };
 
                 host.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
                 {
-                    if (dragActive) { OnDockMouseUp(s, e); return; }
-                    dragIdx = -1;
-                    StartAnim();
-                    e.Handled = true;
-                    LaunchTarget(slot.Item.Target);
+                    OnDockMouseUp(s, e);
                 };
 
                 var ctx = new ContextMenu { FlowDirection = FlowDirection.RightToLeft, FontFamily = Theme.Font };

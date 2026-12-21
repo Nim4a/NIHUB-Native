@@ -32,14 +32,14 @@
 
 **روش پیشنهادی — نصب‌کننده (Installer):**
 
-1. از صفحهٔ [Releases](https://github.com/Nim4a/NIHUB-Native/releases) فایل **`NIHUB-Native-Setup-1.0.0.exe`** را دانلود و اجرا کن.
+1. از صفحهٔ [Releases](https://github.com/Nim4a/NIHUB-Native/releases) فایل **`NIHUB-Native-Setup-1.0.1.exe`** را دانلود و اجرا کن.
 2. به‌صورت پیش‌فرض در `%LOCALAPPDATA%\Programs\NIHUB Native` نصب می‌شود (بدون نیاز به دسترسی ادمین؛ مسیر نصب قابل تغییر است) و میان‌بر منوی شروع، دسکتاپ و گزینهٔ اجرای خودکار با ویندوز دارد.
 3. نیاز به نصب هیچ پیش‌نیاز جانبی (مثل WebView2) نیست.
 4. حذف نصب از طریق `uninst.exe` یا «برنامه‌ها و ویژگی‌ها» انجام می‌شود و تنظیماتت در پوشهٔ `data` به انتخاب خودت حفظ یا پاک می‌شوند.
 
 **روش پرتابل (بدون نصب):**
 
-1. فایل **`NIHUB-Native-Portable-1.0.0.zip`** را از [Releases](https://github.com/Nim4a/NIHUB-Native/releases) دانلود و استخراج کن.
+1. فایل **`NIHUB-Native-Portable-1.0.1.zip`** را از [Releases](https://github.com/Nim4a/NIHUB-Native/releases) دانلود و استخراج کن.
 2. فایل `NiHUB.Native.exe` را اجرا کن (تنظیمات در پوشهٔ `data` کنار برنامه ذخیره می‌شوند).
 
 ### ویجت‌های همراه (۲۶ ویجت)
@@ -84,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File .\verify.ps1
 برای ساخت اینستالر NSIS و بستهٔ پرتابل (نیازمند NSIS):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1 -Version 1.0.1
 ```
 
 ---
@@ -106,8 +106,8 @@ powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1 -Version 
 
 ### Download & Install
 
-- **Installer (recommended):** download **`NIHUB-Native-Setup-1.0.0.exe`** from [Releases](https://github.com/Nim4a/NIHUB-Native/releases).
-- **Portable:** download **`NIHUB-Native-Portable-1.0.0.zip`**, extract anywhere, and run `NiHUB.Native.exe`.
+- **Installer (recommended):** download **`NIHUB-Native-Setup-1.0.1.exe`** from [Releases](https://github.com/Nim4a/NIHUB-Native/releases).
+- **Portable:** download **`NIHUB-Native-Portable-1.0.1.zip`**, extract anywhere, and run `NiHUB.Native.exe`.
 
 ### Build from Source
 

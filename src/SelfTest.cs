@@ -400,6 +400,84 @@ namespace NiHubNative
             }
             Check("autoshutdown-settings-classic", asrSetOk);
 
+            var dockW = widgets.OfType<DockWidget>().FirstOrDefault();
+            bool dockHoldGateOk = false;
+            bool dockReorderOk = false;
+            bool dockTrashDeleteOk = false;
+            bool dockCancelRestoreOk = false;
+            if (dockW != null && dockW.ItemCount >= 3)
+            {
+                var origLabels = dockW.ItemLabels;
+                var origCount = dockW.ItemCount;
+                Point p0 = dockW.GetSlotCenterForTest(0);
+                Point p2 = dockW.GetSlotCenterForTest(2);
+
+                // 1) 2-second hold gate: < 2000ms must NOT arm drag; moving > 10px before 2s cancels hold; >= 2000ms arms drag
+                dockW.BeginIconHoldForTest(0, p0);
+                dockW.TickHoldAt(1200);
+                bool midHoldState = dockW.IsHolding && !dockW.IsDragActive && dockW.HoldProgress > 0.45 && dockW.HoldProgress < 0.70;
+                dockW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                dockW.UpdateLayout();
+                Capture(dockW, Path.Combine(outputDirectory, "dock-hold-progress.png"));
+
+                // Moving > 10px before 2s must cancel hold without arming drag
+                dockW.MoveIconPointer(new Point(p0.X + 16, p0.Y));
+                bool cancelledOnMove = !dockW.IsHolding && !dockW.IsDragActive;
+
+                // Fresh hold to full 2000ms arms drag pickup + creates floating ghost window
+                dockW.BeginIconHoldForTest(0, p0);
+                dockW.TickHoldAt(1900);
+                bool notArmedAt1900 = dockW.IsHolding && !dockW.IsDragActive;
+                dockW.TickHoldAt(DockWidget.HoldDurationMs);
+                bool armedAt2000 = !dockW.IsHolding && dockW.IsDragActive && dockW.HasActiveGhostWindow;
+                dockHoldGateOk = DockWidget.HoldDurationMs == 2000 && midHoldState && cancelledOnMove && notArmedAt1900 && armedAt2000;
+
+                // 2) Cancel during active drag restores original order cleanly and closes ghost
+                dockW.MoveIconPointer(p2);
+                bool swappedDuringDrag = dockW.ItemLabels.Length == origCount && dockW.ItemLabels[2] == origLabels[0];
+                dockW.CancelIconInteraction();
+                dockCancelRestoreOk = swappedDuringDrag && !dockW.IsDragActive && !dockW.HasActiveGhostWindow && dockW.ItemLabels[0] == origLabels[0];
+
+                // 3) Reorder after 2s hold and drop inside bar commits new order
+                dockW.BeginIconHoldForTest(0, p0);
+                dockW.TickHoldAt(DockWidget.HoldDurationMs);
+                dockW.MoveIconPointer(p2);
+                dockW.EndIconInteraction(p2, true);
+                string persistedOrder = finalStore.Data.OptionsFor("dock").ContainsKey("items") ? finalStore.Data.OptionsFor("dock")["items"] : "";
+                dockReorderOk = !dockW.IsDragActive
+                    && !dockW.HasActiveGhostWindow
+                    && dockW.ItemCount == origCount
+                    && dockW.ItemLabels[2] == origLabels[0]
+                    && dockW.ItemLabels[0] == origLabels[1]
+                    && persistedOrder.IndexOf(origLabels[1], StringComparison.Ordinal) < persistedOrder.IndexOf(origLabels[0], StringComparison.Ordinal);
+
+                // 4) Drag outside on ALL 4 sides enters trash mode, releasing deletes item
+                Point curP0 = dockW.GetSlotCenterForTest(0);
+                string victimLabel = dockW.ItemLabels[0];
+                dockW.BeginIconHoldForTest(0, curP0);
+                dockW.TickHoldAt(DockWidget.HoldDurationMs);
+                dockW.MoveIconPointer(new Point(curP0.X, -60));
+                bool trashTop = dockW.IsTrashMode;
+                dockW.MoveIconPointer(new Point(curP0.X, dockW.IconLayerHeight + 60));
+                bool trashBottom = dockW.IsTrashMode;
+                dockW.MoveIconPointer(new Point(-60, curP0.Y));
+                bool trashLeft = dockW.IsTrashMode;
+                dockW.MoveIconPointer(new Point(dockW.IconLayerWidth + 60, curP0.Y));
+                bool trashRight = dockW.IsTrashMode;
+                dockW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                dockW.UpdateLayout();
+                Capture(dockW, Path.Combine(outputDirectory, "dock-trash-mode.png"));
+                dockW.EndIconInteraction(new Point(dockW.IconLayerWidth + 60, curP0.Y), true);
+                dockTrashDeleteOk = trashTop && trashBottom && trashLeft && trashRight
+                    && !dockW.IsDragActive && !dockW.IsTrashMode && !dockW.HasActiveGhostWindow
+                    && dockW.ItemCount == origCount - 1
+                    && !dockW.ItemLabels.Contains(victimLabel);
+            }
+            Check("dock-hold-2s-gate", dockHoldGateOk);
+            Check("dock-hold-cancel-restores", dockCancelRestoreOk);
+            Check("dock-hold-reorder", dockReorderOk);
+            Check("dock-hold-drag-out-delete", dockTrashDeleteOk);
+
             int badMenus = 0;
             foreach (NativeWidget w in widgets)
             {
