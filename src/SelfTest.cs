@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -55,6 +56,61 @@ namespace NiHubNative
             var png = new PngBitmapEncoder();
             png.Frames.Add(BitmapFrame.Create(bitmap));
             using (var stream = File.Create(file)) png.Save(stream);
+        }
+
+        static bool HasVisualDescendant<T>(DependencyObject root) where T : DependencyObject
+        {
+            if (root == null) return false;
+            int n = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < n; i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is T || HasVisualDescendant<T>(child)) return true;
+            }
+            return false;
+        }
+
+        static bool ContainsText(DependencyObject root, string needle)
+        {
+            if (root == null) return false;
+            var tb = root as TextBlock;
+            if (tb != null && !string.IsNullOrEmpty(tb.Text) && tb.Text.IndexOf(needle, StringComparison.Ordinal) >= 0) return true;
+            int n = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < n; i++)
+                if (ContainsText(VisualTreeHelper.GetChild(root, i), needle)) return true;
+            return false;
+        }
+
+        static double FirstTextBlockFontSize(NativeWidget w)
+        {
+            if (w == null || w.Content == null) return -1;
+            return FindFirstTextBlockFontSize(w.Content as DependencyObject);
+        }
+
+        static double FindFirstTextBlockFontSize(DependencyObject node)
+        {
+            if (node == null) return -1;
+            var tb = node as TextBlock;
+            if (tb != null && tb.FontSize > 0) return tb.FontSize;
+            if (node is Visual || node is System.Windows.Media.Media3D.Visual3D)
+            {
+                int vc = VisualTreeHelper.GetChildrenCount(node);
+                for (int i = 0; i < vc; i++)
+                {
+                    double r = FindFirstTextBlockFontSize(VisualTreeHelper.GetChild(node, i));
+                    if (r > 0) return r;
+                }
+            }
+            foreach (object child in LogicalTreeHelper.GetChildren(node))
+            {
+                var d = child as DependencyObject;
+                if (d != null)
+                {
+                    double r = FindFirstTextBlockFontSize(d);
+                    if (r > 0) return r;
+                }
+            }
+            return -1;
         }
 
         static void Capture(NativeWidget widget, string file)
@@ -194,6 +250,15 @@ namespace NiHubNative
                     top5.Refresh();
                     topFiveOk = memOk && top5.RenderedRowCount == 5;
                 }
+                if (widget is NetworkWidget)
+                {
+                    // Allow background adapter query to populate rows before PNG capture
+                    for (int wait = 0; wait < 20; wait++)
+                    {
+                        Thread.Sleep(60);
+                        widget.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                    }
+                }
 
                 TraceStep("capture " + widget.Id);
                 Capture(widget, Path.Combine(outputDirectory, widget.Id + ".png"));
@@ -205,11 +270,191 @@ namespace NiHubNative
             Check("topfive-modes", topFiveOk);
             Check("window-lifecycle", windowsOk);
 
+            var dualCal = widgets.OfType<DualCalendarWidget>().FirstOrDefault();
+            Check("dualcalendar-present", dualCal != null && dualCal.HasSettings && File.Exists(Path.Combine(outputDirectory, "dualcalendar.png"))
+                && dualCal.TopSeparatorElement != null && dualCal.TopSeparatorElement.Text == "·"
+                && dualCal.ShamsiTagElement != null && dualCal.ShamsiTagElement.Text == "شمسی"
+                && dualCal.GregorianTagElement != null && dualCal.GregorianTagElement.Text == "میلادی");
+            var waveVol = widgets.OfType<WaveWidget>().FirstOrDefault();
+            bool waveHeaderOrderOk = false;
+            if (waveVol != null && waveVol.PercentElement != null && waveVol.MuteButtonElement != null)
+            {
+                var pPct = waveVol.PercentElement.TranslatePoint(new Point(0, 0), waveVol);
+                var pMut = waveVol.MuteButtonElement.TranslatePoint(new Point(0, 0), waveVol);
+                waveHeaderOrderOk = pPct.X < pMut.X; // % on far left, mute button immediately to its right (exact WaveVolume.gadget)
+            }
+            Check("wavevolume-header-order", waveHeaderOrderOk);
+            if (dualCal != null)
+            {
+                dualCal.Position.X = 5200;
+                dualCal.Position.Y = 2400;
+                dualCal.ShowWidget();
+                dualCal.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                Check("offscreen-clamp", dualCal.Left < 4000 && dualCal.Top < 2000 && dualCal.IsVisible);
+            }
+            var netList = NativeSystem.ListNetworkAdapters();
+            Check("network-adapters", netList != null && netList.Count > 0);
+            var netW = widgets.OfType<NetworkWidget>().FirstOrDefault();
+            Check("network-no-scroll", netW != null && !HasVisualDescendant<ScrollViewer>(netW));
+            bool netClean = netW != null && !ContainsText(netW, "وصل") && !ContainsText(netW, "خاموش");
+            Check("network-no-status-words", netClean);
+            if (netW != null)
+            {
+                var netSetStack = new StackPanel { Margin = new Thickness(14) };
+                netW.BuildSettingsContent(netSetStack, delegate { });
+                var netSetWin = new Window
+                {
+                    Width = 320, Height = 580, ShowActivated = false,
+                    FlowDirection = FlowDirection.RightToLeft,
+                    Background = GadgetAssets.HexBrush("#F7F6F3"),
+                    Content = new ScrollViewer { Content = netSetStack, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+                };
+                netSetWin.Left = -2600; netSetWin.Top = 60;
+                netSetWin.Show();
+                netSetWin.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                netSetWin.UpdateLayout();
+                CaptureElement(netSetWin.Content as FrameworkElement, Path.Combine(outputDirectory, "network-settings.png"));
+                netSetWin.Close();
+            }
+            Check("default-light-mode", !finalStore.Data.DarkMode);
+
+            var doffW = widgets.OfType<DisplayOffWidget>().FirstOrDefault();
+            bool doffOk = false;
+            if (doffW != null)
+            {
+                bool notDragPwr = !NativeWidget.IsDragSurface(doffW.PowerButtonElement);
+                bool notDragChip = !NativeWidget.IsDragSurface(doffW.FirstChipElement);
+                doffW.TriggerChip(5);
+                bool started = doffW.HasActiveTimer;
+                doffW.TriggerChip(5);
+                bool stopped = !doffW.HasActiveTimer;
+                doffOk = notDragPwr && notDragChip && started && stopped;
+            }
+            Check("displayoff-buttons-clickable", doffOk);
+
+            var ipW = widgets.OfType<IpInfoWidget>().FirstOrDefault();
+            bool ipBtnOk = false;
+            if (ipW != null)
+            {
+                var run = new System.Windows.Documents.Run("کپی");
+                var tb = new TextBlock(); tb.Inlines.Add(run);
+                var bdr = new Border { Cursor = System.Windows.Input.Cursors.Hand, Child = tb };
+                bool runSafe = !NativeWidget.IsDragSurface(run);
+                ipBtnOk = runSafe
+                    && !NativeWidget.IsDragSurface(ipW.CopyButtonElement)
+                    && !NativeWidget.IsDragSurface(ipW.RefreshButtonElement)
+                    && !NativeWidget.IsDragSurface(ipW.DetailsButtonElement);
+            }
+            Check("ipinfo-buttons-clickable", ipBtnOk);
+
+            var top5W = widgets.OfType<TopFiveWidget>().FirstOrDefault();
+            bool top5BgOnly = false;
+            if (top5W != null)
+            {
+                var tOpts = finalStore.Data.OptionsFor("topfive10");
+                string prevOp = tOpts.ContainsKey("opacity") ? tOpts["opacity"] : "255";
+                tOpts["opacity"] = "75";
+                top5W.ApplySkin();
+                top5BgOnly = top5W.BgOpacityValue < 0.35 && top5W.RootOpacityValue > 0.99 && top5W.RowsOpacityValue > 0.99;
+                top5W.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                top5W.UpdateLayout();
+                Capture(top5W, Path.Combine(outputDirectory, "topfive10-transparent.png"));
+                tOpts["opacity"] = prevOp;
+                top5W.ApplySkin();
+            }
+            Check("topfive-bg-only-opacity", top5BgOnly);
+
+            var asr = widgets.OfType<AutoShutdownWidget>().FirstOrDefault();
+            var monW = widgets.OfType<MonitorWidget>().FirstOrDefault();
+            if (monW != null)
+            {
+                var monOpts = finalStore.Data.OptionsFor("monitor");
+                string prevGpu = monOpts.ContainsKey("mod_gpu") ? monOpts["mod_gpu"] : "0";
+                monOpts["mod_gpu"] = "1";
+                monW.RefreshLocalization();
+                monW.RecomputeHeight();
+                // Trigger ApplySkin via public Refresh or update layout directly
+                var mi = typeof(MonitorWidget).GetMethod("ApplySkin", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if (mi != null) mi.Invoke(monW, null);
+                monW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                monW.UpdateLayout();
+                double monH = monW.Height;
+                Check("monitor-gpu-no-clip", monH >= 260 && monW.ActualHeight >= 260);
+                Capture(monW, Path.Combine(outputDirectory, "monitor-gpu.png"));
+                monOpts["mod_gpu"] = prevGpu;
+                if (mi != null) mi.Invoke(monW, null);
+            }
+            bool asrSetOk = false;
+            if (asr != null)
+            {
+                var asrWin = asr.BuildSettingsWindow();
+                asrWin.Left = -2400;
+                asrWin.Top = 60;
+                asrWin.Show();
+                asrWin.UpdateLayout();
+                asrWin.Dispatcher.Invoke(DispatcherPriority.Render, new Action(delegate { }));
+                var asrRoot = asrWin.Content as FrameworkElement;
+                if (asrRoot != null) CaptureElement(asrRoot, Path.Combine(outputDirectory, "autoshutdown-settings.png"));
+                asrSetOk = asrWin.ActualWidth >= 200 && asrWin.ActualHeight >= 460 && File.Exists(Path.Combine(outputDirectory, "autoshutdown-settings.png"));
+                asrWin.Close();
+            }
+            Check("autoshutdown-settings-classic", asrSetOk);
+
+            int badMenus = 0;
+            foreach (NativeWidget w in widgets)
+            {
+                var cm = w.ContextMenu;
+                if (cm == null) { badMenus++; continue; }
+                bool hasCloseSingle = false;
+                bool hasBareQuit = false;
+                foreach (object item in cm.Items)
+                {
+                    var mi = item as System.Windows.Controls.MenuItem;
+                    if (mi == null) continue;
+                    string hdr = (mi.Header ?? "").ToString().Trim();
+                    if (hdr == "بستن این ویجت") hasCloseSingle = true;
+                    if (hdr == "خروج") hasBareQuit = true;
+                }
+                if (!hasCloseSingle || hasBareQuit) badMenus++;
+            }
+            Check("context-menu-close-single", badMenus == 0);
+
+            widgets[0].CloseWidget();
+            widgets[0].Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+            Check("close-single-isolated", !widgets[0].IsVisible && !widgets[0].Enabled && widgets[1].IsVisible);
+            widgets[0].ShowWidget();
+            widgets[0].Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+
+            var opaqueCorners = new List<string>();
+            foreach (NativeWidget w in widgets)
+            {
+                string pngPath = Path.Combine(outputDirectory, w.Id + ".png");
+                if (!File.Exists(pngPath)) continue;
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.UriSource = new Uri(pngPath);
+                bmp.EndInit();
+                int bw = bmp.PixelWidth, bh = bmp.PixelHeight;
+                int stride = bw * 4;
+                byte[] px = new byte[stride * bh];
+                bmp.CopyPixels(px, stride, 0);
+                int aTL = px[3];
+                int aTR = px[(bw - 1) * 4 + 3];
+                int aBL = px[(bh - 1) * stride + 3];
+                int aBR = px[(bh - 1) * stride + (bw - 1) * 4 + 3];
+                if (aTL > 0 || aTR > 0 || aBL > 0 || aBR > 0)
+                    opaqueCorners.Add(w.Id + "(" + aTL + "," + aTR + "," + aBL + "," + aBR + ")");
+            }
+            if (opaqueCorners.Count > 0) Lines.Add("OpaqueCorners=" + string.Join("; ", opaqueCorners.ToArray()));
+            Check("transparent-rounded-corners", opaqueCorners.Count == 0);
+
             TraceStep("manager-construction");
+            finalStore.Data.DarkMode = true;
             var managerContent = new DossierManager(widgets, finalStore, delegate { finalStore.Save(); return true; });
             var manager = new Window
             {
-                Width = 1180, Height = 780, ShowActivated = false,
+                Width = 1080, Height = 670, ShowActivated = false,
                 FlowDirection = FlowDirection.RightToLeft,
                 FontFamily = Theme.Font,
                 Content = managerContent
@@ -222,10 +467,12 @@ namespace NiHubNative
             manager.UpdateLayout();
             TraceStep("manager-layout");
             Check("manager-native", manager.IsVisible && manager.ActualWidth >= 900);
+            CaptureElement(managerContent, Path.Combine(outputDirectory, "manager-1080.png"));
             foreach (int testWidth in new int[] { 1180, 900 })
             {
                 TraceStep("manager-resize-" + testWidth);
                 manager.Width = testWidth;
+                manager.Height = testWidth >= 1000 ? 670 : 600;
                 manager.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
                 manager.UpdateLayout();
                 TraceStep("manager-render-start");
@@ -234,6 +481,111 @@ namespace NiHubNative
             }
             TraceStep("manager-close");
             manager.Close();
+
+            finalStore.Data.DarkMode = false;
+            var lightContent = new DossierManager(widgets, finalStore, delegate { finalStore.Save(); return true; });
+            var lightWin = new Window
+            {
+                Width = 1258, Height = 752, ShowActivated = false,
+                FlowDirection = FlowDirection.RightToLeft,
+                FontFamily = Theme.Font,
+                Content = lightContent
+            };
+            lightWin.Show();
+            lightWin.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+            lightWin.UpdateLayout();
+            var cg = lightContent.CardGridElement;
+            var vp = lightContent.ViewportElement;
+            bool fullSpan = false;
+            if (cg != null && vp != null && cg.Children.Count >= cg.Columns && cg.Columns >= 2)
+            {
+                double gridW = cg.ActualWidth;
+                double vpW = vp.ViewportWidth;
+                fullSpan = vpW > 200 && gridW >= vpW - 40 && lightContent.LanguageToggleButton != null;
+            }
+            Check("manager-no-empty-column", fullSpan);
+            CaptureElement(lightContent, Path.Combine(outputDirectory, "manager-light.png"));
+            lightWin.Close();
+
+            // Verify English LTR bilingual mode too!
+            L10n.Lang = "en";
+            finalStore.Data.Language = "en";
+            var enContent = new DossierManager(widgets, finalStore, delegate { finalStore.Save(); return true; });
+            var enWin = new Window
+            {
+                Width = 1080, Height = 670, ShowActivated = false,
+                FlowDirection = L10n.Flow,
+                FontFamily = L10n.UiFont,
+                Content = enContent
+            };
+            enWin.Show();
+            enWin.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+            enWin.UpdateLayout();
+            CaptureElement(enContent, Path.Combine(outputDirectory, "manager-light-en.png"));
+            bool enRendered = enContent.FlowDirection == FlowDirection.LeftToRight
+                && ContainsText(enContent, "All Widgets")
+                && ContainsText(enContent, "Language: EN");
+            enWin.Close();
+            Check("bilingual-en-ltr", L10n.IsEn && L10n.Flow == FlowDirection.LeftToRight && enRendered);
+            L10n.Lang = "fa";
+            finalStore.Data.Language = "fa";
+            finalStore.Data.DarkMode = false;
+
+            // Verify global widget font scale affects multiple widget types cleanly, auto-expands Monitor & DualCalendar without clipping, & reverts with zero drift
+            var monForFont = widgets.OfType<MonitorWidget>().FirstOrDefault();
+            var dualForFont = widgets.OfType<DualCalendarWidget>().FirstOrDefault();
+            double monBaseH = monForFont != null ? monForFont.Height : 0;
+            double dualBaseH = dualForFont != null ? dualForFont.Height : 0;
+            double clockBaseFs = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));
+            double ipBaseFs = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "ipinfo"));
+            double topBaseFs = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "topfive10"));
+            double netBaseFs = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "network"));
+            finalStore.Data.WidgetFontScale = 130;
+            foreach (var w in widgets) w.ApplyGlobalFontScale();
+            if (monForFont != null)
+            {
+                monForFont.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                Capture(monForFont, Path.Combine(outputDirectory, "monitor-font130.png"));
+            }
+            if (dualForFont != null)
+            {
+                dualForFont.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                Capture(dualForFont, Path.Combine(outputDirectory, "dualcalendar-font130.png"));
+            }
+            double mon130H = monForFont != null ? monForFont.Height : 0;
+            double dual130H = dualForFont != null ? dualForFont.Height : 0;
+            double clockUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));
+            double ipUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "ipinfo"));
+            double topUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "topfive10"));
+            double netUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "network"));
+            finalStore.Data.WidgetFontScale = 100;
+            foreach (var w in widgets) w.ApplyGlobalFontScale();
+            double clockBack = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));
+            double ipBack = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "ipinfo"));
+            bool globalFontOk = clockBaseFs > 0 && ipBaseFs > 0 && topBaseFs > 0 && netBaseFs > 0
+                && clockUp > clockBaseFs * 1.25 && ipUp > ipBaseFs * 1.25
+                && topUp > topBaseFs * 1.25 && netUp > netBaseFs * 1.25
+                && Math.Abs(clockBack - clockBaseFs) < 0.05 && Math.Abs(ipBack - ipBaseFs) < 0.05;
+            Check("global-widget-font-scale", globalFontOk);
+            Check("monitor-font-scale-no-clip", monForFont != null && mon130H > monBaseH + 10);
+            Check("dualcalendar-font-scale-no-clip", dualForFont != null && dual130H > dualBaseH + 15);
+
+            // Capture manager Settings & Layout tab to verify global font slider label
+            var prefsMgr = new DossierManager(widgets, finalStore, delegate { finalStore.Save(); return true; });
+            var prefsWin = new Window
+            {
+                Width = 1080, Height = 670, ShowActivated = false,
+                FlowDirection = FlowDirection.RightToLeft,
+                FontFamily = Theme.Font,
+                Content = prefsMgr
+            };
+            prefsWin.Show();
+            prefsMgr.SelectNav("prefs");
+            prefsWin.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+            prefsWin.UpdateLayout();
+            Check("prefs-global-font-label", ContainsText(prefsMgr, "اندازهٔ فونت همهٔ ویجت‌ها"));
+            CaptureElement(prefsMgr, Path.Combine(outputDirectory, "manager-prefs.png"));
+            prefsWin.Close();
 
             widgets[0].SetScalePercent(135);
             finalStore.Save();

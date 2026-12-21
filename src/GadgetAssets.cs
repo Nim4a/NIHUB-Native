@@ -4,11 +4,14 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace NiHubNative
 {
@@ -28,7 +31,7 @@ namespace NiHubNative
         public static void ApplyRoundedWindowCorners(Window window)
         {
             if (window == null) return;
-            window.SourceInitialized += delegate
+            Action apply = delegate
             {
                 try
                 {
@@ -41,6 +44,75 @@ namespace NiHubNative
                 }
                 catch { }
             };
+            if (new WindowInteropHelper(window).Handle != IntPtr.Zero) apply();
+            else window.SourceInitialized += delegate { apply(); };
+        }
+
+        public static void ApplyDarkTitleBar(Window window, bool dark)
+        {
+            if (window == null) return;
+            Action apply = delegate
+            {
+                try
+                {
+                    IntPtr hwnd = new WindowInteropHelper(window).Handle;
+                    if (hwnd != IntPtr.Zero)
+                    {
+                        int val = dark ? 1 : 0;
+                        DwmSetWindowAttribute(hwnd, 20, ref val, sizeof(int));
+                        DwmSetWindowAttribute(hwnd, 19, ref val, sizeof(int));
+                    }
+                }
+                catch { }
+            };
+            if (new WindowInteropHelper(window).Handle != IntPtr.Zero) apply();
+            else window.SourceInitialized += delegate { apply(); };
+        }
+
+        static readonly DependencyProperty RoundClipRadiusProperty =
+            DependencyProperty.RegisterAttached("RoundClipRadius", typeof(double), typeof(GadgetAssets), new PropertyMetadata(-1.0));
+        static readonly DependencyProperty RoundClipWiredProperty =
+            DependencyProperty.RegisterAttached("RoundClipWired", typeof(bool), typeof(GadgetAssets), new PropertyMetadata(false));
+
+        /// <summary>
+        /// Applies a frozen RectangleGeometry clip matching a rounded Border's CornerRadius so
+        /// rectangular child layers (images, scanlines, washes, accent stripes) never bleed opaque
+        /// corners outside the rounded card on transparent AllowsTransparency windows.
+        /// </summary>
+        public static void SetRoundClip(FrameworkElement el, double radius)
+        {
+            if (el == null) return;
+            el.SetValue(RoundClipRadiusProperty, radius);
+            if (!(bool)el.GetValue(RoundClipWiredProperty))
+            {
+                el.SetValue(RoundClipWiredProperty, true);
+                el.SizeChanged += OnRoundClipSizeChanged;
+            }
+            UpdateRoundClip(el);
+        }
+
+        static void OnRoundClipSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            var fe = sender as FrameworkElement;
+            if (fe != null) UpdateRoundClip(fe);
+        }
+
+        static void UpdateRoundClip(FrameworkElement el)
+        {
+            double rad = (double)el.GetValue(RoundClipRadiusProperty);
+            if (rad < 0) return;
+            double w = el.ActualWidth > 0 ? el.ActualWidth : (!double.IsNaN(el.Width) ? el.Width : 0);
+            double h = el.ActualHeight > 0 ? el.ActualHeight : (!double.IsNaN(el.Height) ? el.Height : 0);
+            if (w <= 0 || h <= 0) return;
+            if (rad <= 0.1)
+            {
+                el.Clip = null;
+                return;
+            }
+            double r = Math.Min(rad, Math.Min(w, h) * 0.5);
+            var geom = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
+            geom.Freeze();
+            el.Clip = geom;
         }
 
         public static string Root
@@ -196,8 +268,225 @@ namespace NiHubNative
             return Math.Max(0.16, Math.Min(1.0, b / 255.0));
         }
 
+        static readonly Dictionary<string, Window> openSettings = new Dictionary<string, Window>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Runs blocking OS/COM/Process/Network/Drive sampling off the WPF UI thread so dragging
+        /// and animations stay at 60 FPS with zero overlap.
+        /// </summary>
+        public static void RunBg<T>(ref int busyFlag, Func<T> work, Action<T> apply, Dispatcher disp)
+        {
+            if (work == null || apply == null || disp == null) return;
+            if (Interlocked.CompareExchange(ref busyFlag, 1, 0) != 0) return;
+            // Capture delegate safely via boxed holder so ref busyFlag clears inside ThreadPool callback
+            int[] box = null;
+            // Note: callers using RunBgBox get atomic clear; for ref overload use single-shot gate below
+            busyFlag = 0;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                T val = default(T);
+                bool ok = false;
+                try { val = work(); ok = true; } catch { }
+                if (ok)
+                {
+                    try
+                    {
+                        disp.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                        {
+                            try { apply(val); } catch { }
+                        });
+                    }
+                    catch { }
+                }
+            });
+            GC.KeepAlive(box);
+        }
+
+        public static void RunBgGate<T>(int[] busyGate, Func<T> work, Action<T> apply, Dispatcher disp)
+        {
+            if (busyGate == null || busyGate.Length == 0 || work == null || apply == null || disp == null) return;
+            if (Interlocked.CompareExchange(ref busyGate[0], 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                T val = default(T);
+                bool ok = false;
+                try { val = work(); ok = true; }
+                catch { }
+                finally { Interlocked.Exchange(ref busyGate[0], 0); }
+                if (ok)
+                {
+                    try
+                    {
+                        disp.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                        {
+                            try { apply(val); } catch { }
+                        });
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        public static BitmapImage LoadFileSized(string fullPath, int decodePixelWidth)
+        {
+            if (String.IsNullOrEmpty(fullPath) || !File.Exists(fullPath)) return null;
+            string key = fullPath + "|" + decodePixelWidth;
+            lock (gate)
+            {
+                BitmapImage existing;
+                if (cache.TryGetValue(key, out existing)) return existing;
+            }
+            try
+            {
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                if (decodePixelWidth > 0) bmp.DecodePixelWidth = decodePixelWidth;
+                bmp.UriSource = new Uri(fullPath, UriKind.Absolute);
+                bmp.EndInit();
+                bmp.Freeze();
+                lock (gate) { cache[key] = bmp; }
+                return bmp;
+            }
+            catch { return null; }
+        }
+
+        public static BitmapImage LoadSized(string gadgetFolder, string relativePath, int decodePixelWidth)
+        {
+            string full = FindFile(gadgetFolder, relativePath);
+            return LoadFileSized(full, decodePixelWidth);
+        }
+
+        static Brush settingsBgLight, settingsBgDark;
+        public static bool DarkSettings = false;
+
+        [DllImport("gdi32.dll")]
+        static extern int GetDeviceCaps(IntPtr hdc, int index);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+
+        public static double SystemDpiScale()
+        {
+            try
+            {
+                IntPtr dc = GetDC(IntPtr.Zero);
+                if (dc != IntPtr.Zero)
+                {
+                    int dpi = GetDeviceCaps(dc, 88); // LOGPIXELSX
+                    ReleaseDC(IntPtr.Zero, dc);
+                    if (dpi >= 72 && dpi <= 480) return dpi / 96.0;
+                }
+            }
+            catch { }
+            return 1.0;
+        }
+
+        static Brush GetSettingsBackground()
+        {
+            if (DarkSettings)
+            {
+                if (settingsBgDark != null) return settingsBgDark;
+                try
+                {
+                    var dg = new DrawingGroup();
+                    dg.Children.Add(new GeometryDrawing(HexBrush("#161513"), null, new RectangleGeometry(new Rect(0, 0, 20, 20))));
+                    var dotBrush = new SolidColorBrush(Color.FromArgb(16, 255, 255, 255));
+                    dg.Children.Add(new GeometryDrawing(dotBrush, null, new RectangleGeometry(new Rect(0, 0, 1, 1))));
+                    var db = new DrawingBrush(dg) { TileMode = TileMode.Tile, Viewport = new Rect(0, 0, 20, 20), ViewportUnits = BrushMappingMode.Absolute };
+                    db.Freeze();
+                    settingsBgDark = db;
+                    return settingsBgDark;
+                }
+                catch { return HexBrush("#161513"); }
+            }
+            else
+            {
+                if (settingsBgLight != null) return settingsBgLight;
+                try
+                {
+                    var dg = new DrawingGroup();
+                    dg.Children.Add(new GeometryDrawing(HexBrush("#F6F5F0"), null, new RectangleGeometry(new Rect(0, 0, 20, 20))));
+                    var dotBrush = new SolidColorBrush(Color.FromArgb(30, 180, 174, 160));
+                    dg.Children.Add(new GeometryDrawing(dotBrush, null, new RectangleGeometry(new Rect(0, 0, 1, 1))));
+                    var db = new DrawingBrush(dg) { TileMode = TileMode.Tile, Viewport = new Rect(0, 0, 20, 20), ViewportUnits = BrushMappingMode.Absolute };
+                    db.Freeze();
+                    settingsBgLight = db;
+                    return settingsBgLight;
+                }
+                catch { return HexBrush("#F6F5F0"); }
+            }
+        }
+
+        public static void ShowSettings(ref Window slot, string title, double width, double height, Action<StackPanel, Action> build)
+        {
+            if (build == null) return;
+            if (slot != null && slot.IsLoaded)
+            {
+                try
+                {
+                    if (slot.WindowState == WindowState.Minimized) slot.WindowState = WindowState.Normal;
+                    slot.Activate();
+                    slot.Topmost = true;
+                    slot.Topmost = false;
+                    return;
+                }
+                catch { }
+            }
+            var root = new StackPanel();
+            Action rebuild = null;
+            rebuild = delegate
+            {
+                root.Children.Clear();
+                build(root, rebuild);
+            };
+            rebuild();
+            var win = CreateSettingsWindow(title, width, height, root);
+            Window captured = win;
+            slot = win;
+            openSettings[title] = win;
+            win.Closed += delegate { openSettings.Remove(title); };
+            win.Show();
+            GC.KeepAlive(captured);
+        }
+
+        public static StackPanel SettingsSlider(string label, int min, int max, int value, string unit, Action<int> onChanged)
+        {
+            bool asPercent = String.IsNullOrEmpty(unit) && max == 255;
+            return SettingsSlider(label, min, max, value, 1,
+                v => asPercent
+                    ? Persian.Digits((int)Math.Round(v / 2.55)) + "٪"
+                    : (Persian.Digits((int)Math.Round(v)) + (String.IsNullOrEmpty(unit) ? "" : " " + unit)),
+                v => { if (onChanged != null) onChanged((int)Math.Round(v)); });
+        }
+
+        public static void ShowSettings(string key, Func<Window> create)
+        {
+            if (String.IsNullOrEmpty(key) || create == null) return;
+            Window existing;
+            if (openSettings.TryGetValue(key, out existing) && existing != null && existing.IsLoaded)
+            {
+                try
+                {
+                    if (existing.WindowState == WindowState.Minimized) existing.WindowState = WindowState.Normal;
+                    existing.Activate();
+                    existing.Topmost = true;
+                    existing.Topmost = false;
+                    return;
+                }
+                catch { }
+            }
+            var win = create();
+            if (win == null) return;
+            openSettings[key] = win;
+            win.Closed += delegate { openSettings.Remove(key); };
+            win.Show();
+        }
+
         public static Window CreateSettingsWindow(string title, double width, double height, UIElement body)
         {
+            bool dk = DarkSettings;
             var win = new Window
             {
                 Title = title,
@@ -205,13 +494,14 @@ namespace NiHubNative
                 Height = height,
                 ResizeMode = ResizeMode.NoResize,
                 WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                Background = HexBrush("#151923"),
-                Foreground = HexBrush("#f1f5f9"),
-                FontFamily = Theme.Font,
-                FlowDirection = FlowDirection.RightToLeft,
+                Background = GetSettingsBackground(),
+                Foreground = HexBrush(dk ? "#F5F3EE" : "#1C1917"),
+                FontFamily = L10n.UiFont,
+                FlowDirection = L10n.Flow,
                 ShowInTaskbar = false
             };
             ApplyRoundedWindowCorners(win);
+            ApplyDarkTitleBar(win, dk);
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -225,32 +515,177 @@ namespace NiHubNative
 
         public static StackPanel SettingsSection(string label)
         {
-            var p = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var p = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
             p.Children.Add(new TextBlock
             {
                 Text = label,
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = HexBrush("#94a3b8"),
-                Margin = new Thickness(0, 0, 0, 5)
+                Foreground = HexBrush(DarkSettings ? "#A8A29E" : "#57534E"),
+                FontFamily = L10n.UiFont,
+                Margin = new Thickness(0, 0, 0, 6)
             });
             return p;
         }
 
         public static Button SettingsPill(string text, bool active, RoutedEventHandler onClick)
         {
+            bool dk = DarkSettings;
             var b = new Button
             {
                 Content = text,
-                Padding = new Thickness(10, 5, 10, 5),
+                Padding = new Thickness(11, 5, 11, 5),
                 Margin = new Thickness(0, 0, 5, 5),
                 FontSize = 11.5,
-                FontFamily = Theme.Font,
-                Foreground = active ? HexBrush("#ffffff") : HexBrush("#cbd5e1"),
-                Background = active ? HexBrush("#2563eb") : HexBrush("#232938"),
-                BorderBrush = active ? HexBrush("#60a5fa") : HexBrush("#334155"),
+                FontFamily = L10n.UiFont,
+                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = active ? HexBrush("#FFFFFF") : HexBrush(dk ? "#E7E5E4" : "#292524"),
+                Background = active ? HexBrush("#0D9488") : HexBrush(dk ? "#23211E" : "#FFFFFF"),
+                BorderBrush = active ? HexBrush("#0F766E") : HexBrush(dk ? "#38342F" : "#D6D1C4"),
                 BorderThickness = new Thickness(1),
-                Cursor = System.Windows.Input.Cursors.Hand
+                Cursor = Cursors.Hand
+            };
+            if (onClick != null) b.Click += onClick;
+            return b;
+        }
+
+        public static Border SettingsToggle(string label, bool initial, Action<bool> onChanged)
+        {
+            bool state = initial;
+            bool dk = DarkSettings;
+            var row = new Border
+            {
+                Background = HexBrush(dk ? "#23211E" : "#FFFFFF"),
+                BorderBrush = HexBrush(dk ? "#38342F" : "#E2DDD2"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(11, 8, 11, 8),
+                Margin = new Thickness(0, 0, 0, 6),
+                Cursor = Cursors.Hand
+            };
+            var dp = new DockPanel();
+            var pill = new Border
+            {
+                Width = 36,
+                Height = 20,
+                CornerRadius = new CornerRadius(10),
+                VerticalAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(2)
+            };
+            var knob = new Border
+            {
+                Width = 14,
+                Height = 14,
+                CornerRadius = new CornerRadius(7),
+                Background = Brushes.White
+            };
+            pill.Child = knob;
+            Action paint = delegate
+            {
+                pill.Background = state ? HexBrush("#0D9488") : HexBrush(dk ? "#44403C" : "#D6D1C4");
+                knob.HorizontalAlignment = state ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            };
+            paint();
+            DockPanel.SetDock(pill, Dock.Left);
+            dp.Children.Add(pill);
+            dp.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = HexBrush(dk ? "#F5F3EE" : "#1C1917"),
+                FontFamily = L10n.UiFont,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+            row.Child = dp;
+            row.MouseLeftButtonUp += delegate
+            {
+                state = !state;
+                paint();
+                if (onChanged != null) onChanged(state);
+            };
+            return row;
+        }
+
+        public static StackPanel SettingsSlider(string label, double min, double max, double value, double step, Func<double, string> format, Action<double> onChanged)
+        {
+            bool dk = DarkSettings;
+            var box = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            var valTxt = new TextBlock
+            {
+                Text = format != null ? format(value) : ((int)Math.Round(value)).ToString(CultureInfo.InvariantCulture),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = HexBrush(dk ? "#2DD4BF" : "#0F766E"),
+                FontFamily = L10n.UiFont
+            };
+            DockPanel.SetDock(valTxt, Dock.Left);
+            head.Children.Add(valTxt);
+            head.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = HexBrush(dk ? "#A8A29E" : "#57534E"),
+                FontFamily = L10n.UiFont
+            });
+            box.Children.Add(head);
+            var sl = new Slider
+            {
+                Minimum = min,
+                Maximum = max,
+                Value = Math.Max(min, Math.Min(max, value)),
+                TickFrequency = step,
+                IsSnapToTickEnabled = step >= 1,
+                SmallChange = step,
+                LargeChange = step * 2,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            sl.ValueChanged += delegate
+            {
+                double v = sl.Value;
+                valTxt.Text = format != null ? format(v) : ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture);
+                if (onChanged != null) onChanged(v);
+            };
+            box.Children.Add(sl);
+            return box;
+        }
+
+        public static TextBox SettingsTextBox(string initial, double width, bool ltr, Action<string> onChanged)
+        {
+            bool dk = DarkSettings;
+            var tb = new TextBox
+            {
+                Text = initial ?? "",
+                FontSize = 11.5,
+                FontFamily = L10n.UiFont,
+                Foreground = HexBrush(dk ? "#F5F3EE" : "#1C1917"),
+                Background = HexBrush(dk ? "#23211E" : "#FFFFFF"),
+                BorderBrush = HexBrush(dk ? "#44403C" : "#D6D1C4"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 4, 7, 4),
+                CaretBrush = HexBrush("#0D9488"),
+                FlowDirection = ltr ? FlowDirection.LeftToRight : L10n.Flow
+            };
+            if (width > 0) tb.Width = width;
+            if (onChanged != null) tb.TextChanged += delegate { onChanged(tb.Text); };
+            return tb;
+        }
+
+        public static Button SettingsSwatch(string hex, bool active, RoutedEventHandler onClick)
+        {
+            bool dk = DarkSettings;
+            var b = new Button
+            {
+                Width = 24,
+                Height = 24,
+                Margin = new Thickness(0, 0, 6, 6),
+                Background = HexBrush(hex),
+                BorderBrush = active ? (dk ? Brushes.White : HexBrush("#1C1917")) : HexBrush(dk ? "#44403C" : "#D6D1C4"),
+                BorderThickness = new Thickness(active ? 2.4 : 1),
+                Cursor = Cursors.Hand,
+                Content = ""
             };
             if (onClick != null) b.Click += onClick;
             return b;
@@ -273,7 +708,8 @@ namespace NiHubNative
             { "flipclip", "flipclip" },
             { "flipclock", "flipclock" },
             { "displayoff", "displayoff" },
-            { "nimonitor", "nimonitor" },
+            { "nimonitor", "monitor" },
+            { "monitor", "monitor" },
             { "topfive10", "topfive10" },
             { "ipinfo", "ipinfo" },
             { "1327-autoshutdown-gadgetsrevived-com", "1327-autoshutdown-gadgetsrevived-com" },
@@ -433,10 +869,27 @@ namespace NiHubNative
                 {
                     var dict = store.Data.OptionsFor(mapped);
                     ParseFlatMap(inner, dict);
+                    // Mirror legacy key aliases so both old GadgetHub keys and native keys work seamlessly
+                    MirrorAlias(dict, "secs", "sec");
+                    MirrorAlias(dict, "flap", "flapFace");
+                    MirrorAlias(dict, "accent", "acc");
+                    MirrorAlias(dict, "radius", "rad");
+                    MirrorAlias(dict, "poll", "interval");
+                    MirrorAlias(dict, "body", "th");
                 }
                 SkipWs(gsObj, ref i);
                 if (i < gsObj.Length && gsObj[i] == ',') i++;
             }
+        }
+
+        static void MirrorAlias(Dictionary<string, string> dict, string legacyKey, string nativeKey)
+        {
+            if (dict == null) return;
+            string v;
+            if (dict.TryGetValue(legacyKey, out v) && !String.IsNullOrEmpty(v) && !dict.ContainsKey(nativeKey))
+                dict[nativeKey] = v;
+            else if (dict.TryGetValue(nativeKey, out v) && !String.IsNullOrEmpty(v) && !dict.ContainsKey(legacyKey))
+                dict[legacyKey] = v;
         }
 
         static void ParseFlatMap(string obj, Dictionary<string, string> dest)

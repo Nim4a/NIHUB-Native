@@ -37,8 +37,13 @@ namespace NiHubNative
         readonly List<Border> coreFills = new List<Border>();
         readonly List<TextBlock> coreTxts = new List<TextBlock>();
         Window settingsWin;
+        DispatcherTimer sampleTimer;
+        readonly int[] sampleGate = new int[1];
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
+        int IntervalSec { get { return GadgetAssets.OptInt(Opts, "interval", 2, 1, 10); } }
+        string CpuColor { get { return GadgetAssets.Opt(Opts, "cpu_col", "#38bdf8"); } }
+        string RamColor { get { return GadgetAssets.Opt(Opts, "ram_col", "#fbbf24"); } }
 
         public AllCpuWidget(NativeStore store) : base(store) { }
 
@@ -132,11 +137,31 @@ namespace NiHubNative
 
             vb.Child = canvas;
             rootGrid.Children.Add(vb);
-            rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+            ApplySkin();
 
-            Sample();
-            WhileVisible(TimeSpan.FromSeconds(1), Sample);
+            sampleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(IntervalSec) };
+            sampleTimer.Tick += delegate { if (IsVisible) SampleAsync(); };
+            IsVisibleChanged += delegate
+            {
+                if (IsVisible) { sampleTimer.Interval = TimeSpan.FromSeconds(IntervalSec); sampleTimer.Start(); SampleAsync(); }
+                else sampleTimer.Stop();
+            };
+            Closed += delegate { sampleTimer.Stop(); };
+            if (IsVisible) sampleTimer.Start();
+            SampleAsync();
             return rootGrid;
+        }
+
+        void ApplySkin()
+        {
+            if (rootGrid == null) return;
+            rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+            var cb = GadgetAssets.HexBrush(CpuColor);
+            var rb = GadgetAssets.HexBrush(RamColor);
+            if (totalFill != null) totalFill.Background = cb;
+            if (totalValTxt != null) totalValTxt.Foreground = cb;
+            if (ramFill != null) ramFill.Background = rb;
+            if (ramValTxt != null) ramValTxt.Foreground = rb;
         }
 
         static Border AddClassicBar(Canvas canvas, double x, double y, double w, double h, string fillHex)
@@ -176,19 +201,46 @@ namespace NiHubNative
             return name.Replace("(R)", "").Replace("(TM)", "").Replace("CPU", "").Replace("  ", " ").Trim();
         }
 
-        void Sample()
-        {
-            MachineSample sample = sys.Sample();
-            int tot = sample.CpuReady ? (int)Math.Round(sample.CpuPercent) : 0;
-            totalValTxt.Text = tot.ToString(CultureInfo.InvariantCulture) + "%";
-            totalFill.Width = Math.Max(0, Math.Min(111, tot / 100.0 * 111.0));
+        sealed class CpuSnap { public MachineSample S; public double[] Cores; }
 
-            double[] cores = sys.SamplePerCore();
+        void SampleAsync()
+        {
+            GadgetAssets.RunBgGate(sampleGate, delegate
+            {
+                return new CpuSnap { S = sys.Sample(false), Cores = sys.SamplePerCore() };
+            }, ApplySample, Dispatcher);
+        }
+
+        int lastTot = -1;
+        int[] lastCorePct;
+
+        void ApplySample(CpuSnap snap)
+        {
+            if (snap == null) return;
+            MachineSample sample = snap.S;
+            int tot = sample.CpuReady ? (int)Math.Round(sample.CpuPercent) : 0;
+            if (tot != lastTot)
+            {
+                lastTot = tot;
+                totalValTxt.Text = tot.ToString(CultureInfo.InvariantCulture) + "%";
+                totalFill.Width = Math.Max(0, Math.Min(111, tot / 100.0 * 111.0));
+            }
+
+            double[] cores = snap.Cores;
+            if (lastCorePct == null || lastCorePct.Length != coreFills.Count)
+            {
+                lastCorePct = new int[coreFills.Count];
+                for (int i = 0; i < lastCorePct.Length; i++) lastCorePct[i] = -1;
+            }
             for (int i = 0; i < coreFills.Count; i++)
             {
                 int v = (cores != null && i < cores.Length) ? (int)Math.Round(cores[i]) : tot;
-                coreTxts[i].Text = v.ToString(CultureInfo.InvariantCulture) + "%";
-                coreFills[i].Width = Math.Max(0, Math.Min(111, v / 100.0 * 111.0));
+                if (v != lastCorePct[i])
+                {
+                    lastCorePct[i] = v;
+                    coreTxts[i].Text = v.ToString(CultureInfo.InvariantCulture) + "%";
+                    coreFills[i].Width = Math.Max(0, Math.Min(111, v / 100.0 * 111.0));
+                }
             }
 
             int ramPct = sample.MemoryReady ? (int)Math.Round(sample.RamPercent) : 0;
@@ -199,15 +251,48 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255); };
-            sOp.Children.Add(sl); root.Children.Add(sOp);
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات All CPU Meter", 290, 170, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات All CPU Meter", 325, 390, delegate(StackPanel root, Action rebuild)
+            {
+                var sInt = GadgetAssets.SettingsSection("بازه تازه‌سازی");
+                var wpI = new WrapPanel();
+                foreach (int sec in new[] { 1, 2, 3, 5 })
+                {
+                    int sv = sec;
+                    wpI.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(sv) + " ثانیه", IntervalSec == sv, delegate
+                    {
+                        Opts["interval"] = sv.ToString(CultureInfo.InvariantCulture);
+                        ScheduleSave();
+                        if (sampleTimer != null) sampleTimer.Interval = TimeSpan.FromSeconds(sv);
+                        rebuild();
+                    }));
+                }
+                sInt.Children.Add(wpI); root.Children.Add(sInt);
+
+                var sCc = GadgetAssets.SettingsSection("رنگ نمودار CPU");
+                var wpC = new WrapPanel();
+                foreach (string hex in new[] { "#38bdf8", "#22c55e", "#f43f5e", "#a855f7", "#f59e0b", "#ffffff" })
+                {
+                    string hx = hex;
+                    wpC.Children.Add(GadgetAssets.SettingsSwatch(hx, CpuColor == hx, delegate { Opts["cpu_col"] = hx; ScheduleSave(); ApplySkin(); rebuild(); }));
+                }
+                sCc.Children.Add(wpC); root.Children.Add(sCc);
+
+                var sRc = GadgetAssets.SettingsSection("رنگ نمودار RAM");
+                var wpR = new WrapPanel();
+                foreach (string hex in new[] { "#fbbf24", "#38bdf8", "#10b981", "#f43f5e", "#a855f7", "#e2e8f0" })
+                {
+                    string hx = hex;
+                    wpR.Children.Add(GadgetAssets.SettingsSwatch(hx, RamColor == hx, delegate { Opts["ram_col"] = hx; ScheduleSave(); ApplySkin(); rebuild(); }));
+                }
+                sRc.Children.Add(wpR); root.Children.Add(sRc);
+
+                var sOp = GadgetAssets.SettingsSection("شفافیت");
+                sOp.Children.Add(GadgetAssets.SettingsSlider("شفافیت ویجت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v)
+                {
+                    Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin();
+                }));
+                root.Children.Add(sOp);
+            });
         }
     }
 
@@ -233,7 +318,12 @@ namespace NiHubNative
         Image bgImg;
         StackPanel driveList;
         Window settingsWin;
+        DispatcherTimer pollTimer;
+        readonly int[] pollGate = new int[1];
+        string lastDriveSig = "";
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
+        bool ShowRemovable { get { return GadgetAssets.Opt(Opts, "removable", "1") != "0"; } }
+        int PollSec { get { return GadgetAssets.OptInt(Opts, "interval", 15, 5, 60); } }
 
         public DrivesWidget(NativeStore store) : base(store) { }
 
@@ -262,23 +352,61 @@ namespace NiHubNative
             rootGrid.Children.Add(dock);
             rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
 
-            Refresh();
-            WhileVisible(TimeSpan.FromSeconds(15), Refresh);
+            pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(PollSec) };
+            pollTimer.Tick += delegate { if (IsVisible) RefreshAsync(); };
+            IsVisibleChanged += delegate
+            {
+                if (IsVisible) { pollTimer.Interval = TimeSpan.FromSeconds(PollSec); pollTimer.Start(); RefreshAsync(); }
+                else pollTimer.Stop();
+            };
+            Closed += delegate { pollTimer.Stop(); };
+            if (IsVisible) pollTimer.Start();
+            RefreshAsync();
             return rootGrid;
         }
 
-        void Refresh()
+        sealed class DriveSnap { public string Root, Label; public double TotalGb, FreeGb; public int Pct; }
+
+        void RefreshAsync()
         {
+            bool incRem = ShowRemovable;
+            GadgetAssets.RunBgGate(pollGate, delegate
+            {
+                var list = new List<DriveSnap>();
+                foreach (DriveInfo d in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (!d.IsReady) continue;
+                        if (d.DriveType != DriveType.Fixed && !(incRem && d.DriveType == DriveType.Removable)) continue;
+                        double totalGb = d.TotalSize / 1073741824.0;
+                        double freeGb = d.AvailableFreeSpace / 1073741824.0;
+                        double usedGb = Math.Max(0, totalGb - freeGb);
+                        int pct = totalGb > 0 ? (int)Math.Round(usedGb / totalGb * 100.0) : 0;
+                        string rp = d.RootDirectory.FullName;
+                        string lbl = String.IsNullOrWhiteSpace(d.VolumeLabel) ? rp.TrimEnd('\\') : (rp.TrimEnd('\\') + " " + d.VolumeLabel);
+                        list.Add(new DriveSnap { Root = rp, Label = lbl, TotalGb = totalGb, FreeGb = freeGb, Pct = pct });
+                    }
+                    catch { }
+                }
+                return list;
+            }, ApplyDrives, Dispatcher);
+        }
+
+        void ApplyDrives(List<DriveSnap> ready)
+        {
+            if (ready == null) return;
+            var sigSb = new System.Text.StringBuilder();
+            foreach (var d in ready) sigSb.Append(d.Root).Append(':').Append(d.Pct).Append(':').Append((int)(d.FreeGb * 10)).Append(';');
+            string sig = sigSb.ToString();
+            if (sig == lastDriveSig && driveList.Children.Count > 0) return;
+            lastDriveSig = sig;
+
             driveList.Children.Clear();
             var driveIcon = GadgetAssets.Load(Folder, "images/drive.png");
             var barBlue = GadgetAssets.Load(Folder, "images/barblue.png");
             var barOrange = GadgetAssets.Load(Folder, "images/barorange.png");
             var barRed = GadgetAssets.Load(Folder, "images/barred.png");
-
-            var ready = new List<DriveInfo>();
-            foreach (DriveInfo d in DriveInfo.GetDrives())
-                if (d.IsReady && (d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable))
-                    ready.Add(d);
 
             int bgIdx = Math.Max(1, Math.Min(8, ready.Count));
             bgImg.Source = GadgetAssets.Load(Folder, "images/back_" + bgIdx + ".png") ?? GadgetAssets.Load(Folder, "images/back_4.png");
@@ -286,13 +414,11 @@ namespace NiHubNative
             rootGrid.Height = currentHeight;
             ApplyScale();
 
-            foreach (DriveInfo d in ready)
+            foreach (DriveSnap d in ready)
             {
-                double totalGb = d.TotalSize / 1073741824.0;
-                double freeGb = d.AvailableFreeSpace / 1073741824.0;
-                double usedGb = Math.Max(0, totalGb - freeGb);
-                int pct = totalGb > 0 ? (int)Math.Round(usedGb / totalGb * 100.0) : 0;
-                string rootPath = d.RootDirectory.FullName;
+                string rootPath = d.Root;
+                int pct = d.Pct;
+                double freeGb = d.FreeGb, totalGb = d.TotalGb;
 
                 var block = new StackPanel { Margin = new Thickness(0, 0, 0, 5), Cursor = Cursors.Hand, ToolTip = "کلیک برای باز کردن " + rootPath };
                 block.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
@@ -308,8 +434,7 @@ namespace NiHubNative
 
                 var left = new StackPanel { Orientation = Orientation.Horizontal };
                 if (driveIcon != null) left.Children.Add(new Image { Source = driveIcon, Width = 12, Height = 12, Margin = new Thickness(0, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center });
-                string lbl = String.IsNullOrWhiteSpace(d.VolumeLabel) ? rootPath.TrimEnd('\\') : (rootPath.TrimEnd('\\') + " " + d.VolumeLabel);
-                left.Children.Add(new TextBlock { Text = lbl, FontFamily = new FontFamily("Segoe UI"), FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis });
+                left.Children.Add(new TextBlock { Text = d.Label, FontFamily = new FontFamily("Segoe UI"), FontSize = 9, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis });
                 topRow.Children.Add(left);
                 block.Children.Add(topRow);
 
@@ -341,15 +466,37 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255); };
-            sOp.Children.Add(sl); root.Children.Add(sOp);
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات Drives Meter", 290, 170, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات Drives Meter", 320, 310, delegate(StackPanel root, Action rebuild)
+            {
+                var sOpt = GadgetAssets.SettingsSection("نمایش درایوها");
+                sOpt.Children.Add(GadgetAssets.SettingsToggle("نمایش درایوهای جداشدنی (فلش / USB)", ShowRemovable, delegate(bool v)
+                {
+                    Opts["removable"] = v ? "1" : "0"; ScheduleSave(); lastDriveSig = ""; RefreshAsync();
+                }));
+                root.Children.Add(sOpt);
+
+                var sInt = GadgetAssets.SettingsSection("بازه بررسی خودکار");
+                var wpI = new WrapPanel();
+                foreach (int sec in new[] { 5, 15, 30, 60 })
+                {
+                    int sv = sec;
+                    wpI.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(sv) + " ثانیه", PollSec == sv, delegate
+                    {
+                        Opts["interval"] = sv.ToString(CultureInfo.InvariantCulture);
+                        ScheduleSave();
+                        if (pollTimer != null) pollTimer.Interval = TimeSpan.FromSeconds(sv);
+                        rebuild();
+                    }));
+                }
+                sInt.Children.Add(wpI); root.Children.Add(sInt);
+
+                var sOp = GadgetAssets.SettingsSection("شفافیت");
+                sOp.Children.Add(GadgetAssets.SettingsSlider("شفافیت ویجت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v)
+                {
+                    Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+                }));
+                root.Children.Add(sOp);
+            });
         }
     }
 
@@ -404,8 +551,7 @@ namespace NiHubNative
                 Width = 176, Height = 176,
                 CornerRadius = new CornerRadius(RadVal),
                 BorderThickness = new Thickness(1),
-                FlowDirection = FlowDirection.RightToLeft,
-                Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+                FlowDirection = FlowDirection.RightToLeft
             };
 
             var layers = new Grid();
@@ -505,6 +651,7 @@ namespace NiHubNative
             byte op = (byte)GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255);
 
             card.CornerRadius = new CornerRadius(RadVal);
+            GadgetAssets.SetRoundClip(card, RadVal);
             card.Background = new SolidColorBrush(GadgetAssets.Hex(BgHex[bi], op));
             card.BorderBrush = isLight ? GadgetAssets.HexBrush("#0f172a", 28) : GadgetAssets.HexBrush("#ffffff", 30);
 
@@ -627,40 +774,23 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sBg = GadgetAssets.SettingsSection("پوسته");
-            var wpBg = new WrapPanel();
-            Action rBg = null;
-            rBg = delegate { wpBg.Children.Clear(); for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rBg(); })); } };
-            rBg(); sBg.Children.Add(wpBg); root.Children.Add(sBg);
-
-            var sA = GadgetAssets.SettingsSection("رنگ لهجه");
-            var wpA = new WrapPanel();
-            Action rA = null;
-            rA = delegate
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم شمسی", 325, 390, delegate(StackPanel root, Action rebuild)
             {
-                wpA.Children.Clear();
-                for (int i = 0; i < AccKeys.Length; i++)
-                {
-                    string k = AccKeys[i];
-                    var b = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccHex[i]), BorderBrush = AccKey == k ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(AccKey == k ? 2.5 : 1), Cursor = Cursors.Hand };
-                    b.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rA(); };
-                    wpA.Children.Add(b);
-                }
-            };
-            rA(); sA.Children.Add(wpA); root.Children.Add(sA);
+                var sBg = GadgetAssets.SettingsSection("پوسته");
+                var wpBg = new WrapPanel();
+                for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rebuild(); })); }
+                sBg.Children.Add(wpBg); root.Children.Add(sBg);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت و گردی گوشه");
-            var slR = new Slider { Minimum = 4, Maximum = 24, Value = RadVal, FlowDirection = FlowDirection.LeftToRight, Margin = new Thickness(0, 0, 0, 6) };
-            slR.ValueChanged += delegate { Opts["rad"] = ((int)slR.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            var slO = new Slider { Minimum = 50, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255), FlowDirection = FlowDirection.LeftToRight };
-            slO.ValueChanged += delegate { Opts["opacity"] = ((int)slO.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(slR); sOp.Children.Add(slO); root.Children.Add(sOp);
+                var sA = GadgetAssets.SettingsSection("رنگ لهجه");
+                var wpA = new WrapPanel();
+                for (int i = 0; i < AccKeys.Length; i++) { string k = AccKeys[i]; wpA.Children.Add(GadgetAssets.SettingsSwatch(AccHex[i], AccKey == k, delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rebuild(); })); }
+                sA.Children.Add(wpA); root.Children.Add(sA);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات تقویم شمسی", 320, 350, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sOp = GadgetAssets.SettingsSection("ظاهر");
+                sOp.Children.Add(GadgetAssets.SettingsSlider("گردی گوشه", 4, 24, RadVal, "px", delegate(int v) { Opts["rad"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                sOp.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 50, 255, GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sOp);
+            });
         }
     }
 
@@ -713,8 +843,7 @@ namespace NiHubNative
                 Width = 176, Height = 176,
                 CornerRadius = new CornerRadius(RadVal),
                 BorderThickness = new Thickness(1),
-                FlowDirection = FlowDirection.LeftToRight,
-                Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Opacity = 0.28, Color = Colors.Black }
+                FlowDirection = FlowDirection.LeftToRight
             };
             var layers = new Grid();
 
@@ -774,6 +903,7 @@ namespace NiHubNative
             Color acc = CurAcc();
             byte op = (byte)GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255);
             card.CornerRadius = new CornerRadius(RadVal);
+            GadgetAssets.SetRoundClip(card, RadVal);
             card.Background = new SolidColorBrush(GadgetAssets.Hex(BgHex[bi], op));
             card.BorderBrush = isLight ? GadgetAssets.HexBrush("#0f172a", 28) : GadgetAssets.HexBrush("#ffffff", 30);
             accentBar.Background = new SolidColorBrush(acc);
@@ -831,50 +961,30 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sBg = GadgetAssets.SettingsSection("پوسته");
-            var wpBg = new WrapPanel();
-            Action rBg = null;
-            rBg = delegate { wpBg.Children.Clear(); for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rBg(); })); } };
-            rBg(); sBg.Children.Add(wpBg); root.Children.Add(sBg);
-
-            var sA = GadgetAssets.SettingsSection("رنگ لهجه");
-            var wpA = new WrapPanel();
-            Action rA = null;
-            rA = delegate
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم میلادی", 325, 430, delegate(StackPanel root, Action rebuild)
             {
-                wpA.Children.Clear();
-                for (int i = 0; i < AccKeys.Length; i++)
-                {
-                    string k = AccKeys[i];
-                    var b = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccHex[i]), BorderBrush = AccKey == k ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(AccKey == k ? 2.5 : 1), Cursor = Cursors.Hand };
-                    b.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rA(); };
-                    wpA.Children.Add(b);
-                }
-            };
-            rA(); sA.Children.Add(wpA); root.Children.Add(sA);
+                var sBg = GadgetAssets.SettingsSection("پوسته");
+                var wpBg = new WrapPanel();
+                for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rebuild(); })); }
+                sBg.Children.Add(wpBg); root.Children.Add(sBg);
 
-            var sWs = GadgetAssets.SettingsSection("شروع هفته");
-            var wpW = new WrapPanel();
-            Action rW = null;
-            rW = delegate
-            {
-                wpW.Children.Clear();
-                wpW.Children.Add(GadgetAssets.SettingsPill("شنبه", WeekStart == 6, delegate { Opts["ws"] = "6"; ScheduleSave(); UpdateView(); rW(); }));
-                wpW.Children.Add(GadgetAssets.SettingsPill("یکشنبه", WeekStart == 0, delegate { Opts["ws"] = "0"; ScheduleSave(); UpdateView(); rW(); }));
-                wpW.Children.Add(GadgetAssets.SettingsPill("دوشنبه", WeekStart == 1, delegate { Opts["ws"] = "1"; ScheduleSave(); UpdateView(); rW(); }));
-            };
-            rW(); sWs.Children.Add(wpW); root.Children.Add(sWs);
+                var sA = GadgetAssets.SettingsSection("رنگ لهجه");
+                var wpA = new WrapPanel();
+                for (int i = 0; i < AccKeys.Length; i++) { string k = AccKeys[i]; wpA.Children.Add(GadgetAssets.SettingsSwatch(AccHex[i], AccKey == k, delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); UpdateView(); rebuild(); })); }
+                sA.Children.Add(wpA); root.Children.Add(sA);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 50, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(sl); root.Children.Add(sOp);
+                var sWs = GadgetAssets.SettingsSection("شروع هفته");
+                var wpW = new WrapPanel();
+                wpW.Children.Add(GadgetAssets.SettingsPill("شنبه", WeekStart == 6, delegate { Opts["ws"] = "6"; ScheduleSave(); UpdateView(); rebuild(); }));
+                wpW.Children.Add(GadgetAssets.SettingsPill("یکشنبه", WeekStart == 0, delegate { Opts["ws"] = "0"; ScheduleSave(); UpdateView(); rebuild(); }));
+                wpW.Children.Add(GadgetAssets.SettingsPill("دوشنبه", WeekStart == 1, delegate { Opts["ws"] = "1"; ScheduleSave(); UpdateView(); rebuild(); }));
+                sWs.Children.Add(wpW); root.Children.Add(sWs);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات تقویم میلادی", 320, 390, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sOp = GadgetAssets.SettingsSection("ظاهر");
+                sOp.Children.Add(GadgetAssets.SettingsSlider("گردی گوشه", 4, 24, RadVal, "px", delegate(int v) { Opts["rad"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                sOp.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 50, 255, GadgetAssets.OptInt(Opts, "opacity", 240, 50, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sOp);
+            });
         }
     }
 }

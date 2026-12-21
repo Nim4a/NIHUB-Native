@@ -21,7 +21,7 @@ namespace NiHubNative
         public static readonly Color BadColor = Color.FromRgb(220, 38, 38);
         public static readonly Color LineColor = Color.FromArgb(28, 255, 255, 255);
 
-        public static SolidColorBrush Brush(Color color) { return new SolidColorBrush(color); }
+        public static SolidColorBrush Brush(Color color) { var b = new SolidColorBrush(color); b.Freeze(); return b; }
         public static readonly SolidColorBrush Text = Brush(TextColor);
         public static readonly SolidColorBrush Muted = Brush(MutedColor);
         public static readonly SolidColorBrush Accent = Brush(AccentColor);
@@ -31,6 +31,14 @@ namespace NiHubNative
         public static readonly SolidColorBrush Line = Brush(LineColor);
         public static readonly SolidColorBrush Card = Brush(CardColor);
         public static readonly SolidColorBrush CardAlt = Brush(CardAltColor);
+
+        public static bool IsDark = false;
+
+        public static SolidColorBrush SurfaceCard { get { return IsDark ? Card : Brush(Color.FromRgb(255, 255, 255)); } }
+        public static SolidColorBrush SurfaceText { get { return IsDark ? Text : Brush(Color.FromRgb(28, 25, 23)); } }
+        public static SolidColorBrush SurfaceMuted { get { return IsDark ? Muted : Brush(Color.FromRgb(87, 83, 78)); } }
+        public static SolidColorBrush SurfaceLine { get { return IsDark ? Line : Brush(Color.FromRgb(226, 221, 210)); } }
+        public static SolidColorBrush SurfaceTrack { get { return IsDark ? Brush(Color.FromArgb(40, 255, 255, 255)) : Brush(Color.FromArgb(26, 28, 25, 23)); } }
 
         public static FontFamily Font;
         public static FontFamily FontMedium;
@@ -62,17 +70,18 @@ namespace NiHubNative
 
         public static Border CardShell(UIElement content, double radius, Thickness padding)
         {
-            var card = new Border
+            var inner = new Border
             {
-                Background = Card,
-                BorderBrush = Line,
+                Background = SurfaceCard,
+                BorderBrush = SurfaceLine,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(radius),
                 Padding = padding,
-                Child = content,
-                Effect = new DropShadowEffect { BlurRadius = 22, ShadowDepth = 3, Opacity = 0.45, Color = Colors.Black }
+                ClipToBounds = true,
+                Child = content
             };
-            return card;
+            GadgetAssets.SetRoundClip(inner, radius);
+            return inner;
         }
 
         public static Button IconButton(string glyph, string tip, double size, RoutedEventHandler click)

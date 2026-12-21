@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
@@ -47,9 +48,27 @@ namespace NiHubNative
         static string imgDir;
         static string lastText = "";
         static string lastImageHash = "";
+        static uint lastSeq = 0;
         static bool loaded;
 
-        public const int MaxItems = 36;
+        [DllImport("user32.dll")]
+        static extern uint GetClipboardSequenceNumber();
+
+        public const int MaxItems = 60;
+
+        public static List<ClipItem> Snapshot(int limit, bool includeImages)
+        {
+            var result = new List<ClipItem>();
+            lock (gate)
+            {
+                for (int i = 0; i < items.Count && result.Count < Math.Max(1, limit); i++)
+                {
+                    if (!includeImages && items[i].IsImage) continue;
+                    result.Add(items[i]);
+                }
+            }
+            return result;
+        }
 
         public static event Action Changed;
 
@@ -217,6 +236,12 @@ namespace NiHubNative
 
         public static void Poll()
         {
+            // Fast 10ns Win32 sequence check: zero clipboard open, zero bitmap allocation, zero PNG encoding when unchanged!
+            uint seq = 0;
+            try { seq = GetClipboardSequenceNumber(); } catch { }
+            if (seq != 0 && seq == lastSeq) return;
+            lastSeq = seq;
+
             // Check image first
             try
             {

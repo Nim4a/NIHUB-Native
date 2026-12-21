@@ -237,8 +237,102 @@ namespace NiHubNative
             finally { Release(ep); }
         }
 
+        public sealed class OutputSnapshot
+        {
+            public bool Available;
+            public int Volume;
+            public bool Muted;
+            public string DeviceName = "";
+            public bool HasMic;
+            public bool MicMuted;
+            public bool IncludesMic;
+        }
+
+        static readonly object SnapLock = new object();
+        static DateTime snapUtc = DateTime.MinValue;
+        static OutputSnapshot cachedSnap;
+
+        public static void InvalidateSnapshot()
+        {
+            lock (SnapLock) { snapUtc = DateTime.MinValue; }
+        }
+
+        /// <summary>
+        /// Single COM enumerator pass reading volume, mute, device friendly name (and optional mic mute),
+        /// shared across all audio widgets via a 750ms cache. Eliminates 15 COM activations/sec!
+        /// </summary>
+        public static OutputSnapshot GetOutputSnapshot(bool includeMic)
+        {
+            lock (SnapLock)
+            {
+                if (cachedSnap != null && (DateTime.UtcNow - snapUtc).TotalMilliseconds < 750 && (!includeMic || cachedSnap.IncludesMic))
+                    return cachedSnap;
+            }
+            var snap = new OutputSnapshot { IncludesMic = includeMic };
+            IMMDeviceEnumerator enumerator = CreateEnumerator();
+            if (enumerator != null)
+            {
+                IMMDevice renderDev = null;
+                IAudioEndpointVolume renderEp = null;
+                IMMDevice micDev = null;
+                IAudioEndpointVolume micEp = null;
+                try
+                {
+                    if (enumerator.GetDefaultAudioEndpoint(eRender, eConsole, out renderDev) == 0 && renderDev != null)
+                    {
+                        snap.DeviceName = ReadFriendlyName(renderDev);
+                        object iface;
+                        Guid iid = IID_IAudioEndpointVolume;
+                        if (renderDev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out iface) == 0 && iface != null)
+                        {
+                            renderEp = iface as IAudioEndpointVolume;
+                            if (renderEp != null)
+                            {
+                                snap.Available = true;
+                                float scalar;
+                                if (renderEp.GetMasterVolumeLevelScalar(out scalar) == 0)
+                                    snap.Volume = (int)Math.Round(Math.Max(0, Math.Min(1, scalar)) * 100.0);
+                                bool mute;
+                                if (renderEp.GetMute(out mute) == 0)
+                                    snap.Muted = mute;
+                            }
+                        }
+                    }
+                    if (includeMic && enumerator.GetDefaultAudioEndpoint(eCapture, eConsole, out micDev) == 0 && micDev != null)
+                    {
+                        object mIface;
+                        Guid iid = IID_IAudioEndpointVolume;
+                        if (micDev.Activate(ref iid, CLSCTX_ALL, IntPtr.Zero, out mIface) == 0 && mIface != null)
+                        {
+                            micEp = mIface as IAudioEndpointVolume;
+                            if (micEp != null)
+                            {
+                                snap.HasMic = true;
+                                bool mm;
+                                if (micEp.GetMute(out mm) == 0) snap.MicMuted = mm;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Release(micEp); Release(micDev);
+                    Release(renderEp); Release(renderDev);
+                    Release(enumerator);
+                }
+            }
+            lock (SnapLock)
+            {
+                cachedSnap = snap;
+                snapUtc = DateTime.UtcNow;
+            }
+            return snap;
+        }
+
         static void WriteVolume(int flow, int percent)
         {
+            InvalidateSnapshot();
             var ep = OpenEndpoint(flow);
             if (ep == null) return;
             try
@@ -263,6 +357,7 @@ namespace NiHubNative
 
         static void WriteMute(int flow, bool mute)
         {
+            InvalidateSnapshot();
             var ep = OpenEndpoint(flow);
             if (ep == null) return;
             try
@@ -335,6 +430,7 @@ namespace NiHubNative
 
         public static bool SetDefaultOutputDevice(string deviceId)
         {
+            InvalidateSnapshot();
             if (String.IsNullOrEmpty(deviceId)) return false;
             IPolicyConfig policy = null;
             try

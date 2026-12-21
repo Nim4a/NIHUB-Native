@@ -4,21 +4,25 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using IOPath = System.IO.Path;
 
 namespace NiHubNative
 {
     /// <summary>
     /// Exact native recreation of 1480_monitoroff_gadgetsrevived.com.gadget:
-    /// Real Dell monitor PNG (images/dell.png -> images/dell2.png on hover/click). Clicking turns off monitor!
+    /// Real Dell monitor PNG (images/dell.png -> images/dell2.png on hover/click) + configurable delay (0/10/20/30s).
+    /// Zero DropShadowEffect for zero-lag layered window rendering.
     /// </summary>
     public sealed class MonitorOffWidget : UtilityWidget
     {
@@ -33,8 +37,11 @@ namespace NiHubNative
         protected override int DefaultRow { get { return 18; } }
 
         Image img;
-        Window settingsWin;
+        TextBlock countBadge;
+        DispatcherTimer delayTimer;
+        int remainSec;
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
+        int DelaySec { get { return GadgetAssets.OptInt(Opts, "delay", 0, 0, 60); } }
 
         public MonitorOffWidget(NativeStore store) : base(store) { }
 
@@ -43,47 +50,138 @@ namespace NiHubNative
             var normal = GadgetAssets.Load(Folder, "images/dell.png");
             var hover = GadgetAssets.Load(Folder, "images/dell2.png") ?? normal;
 
+            var grid = new Grid { Width = 135, Height = 98, Cursor = Cursors.Hand };
             img = new Image
             {
                 Source = normal,
                 Width = 135, Height = 98,
                 Stretch = Stretch.Uniform,
-                Cursor = Cursors.Hand,
                 ToolTip = "کلیک برای خاموش کردن نمایشگر",
                 Opacity = GadgetAssets.OpacityFactor(Opts, 255)
             };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-            img.MouseEnter += delegate { img.Source = hover; };
-            img.MouseLeave += delegate { img.Source = normal; };
-            img.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Linear);
+            GadgetAssets.SetRoundClip(img, 8);
+            grid.Children.Add(img);
+
+            countBadge = new TextBlock
+            {
+                Text = "",
+                FontFamily = Theme.Font,
+                FontSize = 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 14),
+                IsHitTestVisible = false
+            };
+            grid.Children.Add(countBadge);
+
+            Point downPt = new Point();
+            bool pressing = false;
+            grid.MouseEnter += delegate { img.Source = hover; };
+            grid.MouseLeave += delegate { img.Source = normal; pressing = false; };
+            grid.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                DisplayOffWidget.TurnOff();
+                downPt = e.GetPosition(this);
+                pressing = true;
             };
-            return img;
+            grid.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (!pressing || e.LeftButton != MouseButtonState.Pressed) return;
+                Vector d = e.GetPosition(this) - downPt;
+                if (Math.Abs(d.X) >= 5 || Math.Abs(d.Y) >= 5)
+                {
+                    pressing = false;
+                    try { DragMove(); } catch (InvalidOperationException) { }
+                    ScheduleSave();
+                }
+            };
+            grid.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (!pressing) return;
+                pressing = false;
+                if (delayTimer != null && delayTimer.IsEnabled)
+                {
+                    delayTimer.Stop();
+                    remainSec = 0;
+                    countBadge.Text = "";
+                    return;
+                }
+                int d = DelaySec;
+                if (d <= 0)
+                {
+                    DisplayOffWidget.TurnOff();
+                    return;
+                }
+                remainSec = d;
+                countBadge.Text = Persian.Digits(remainSec);
+                if (delayTimer == null)
+                {
+                    delayTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                    delayTimer.Tick += delegate
+                    {
+                        remainSec--;
+                        if (remainSec <= 0)
+                        {
+                            delayTimer.Stop();
+                            countBadge.Text = "";
+                            DisplayOffWidget.TurnOff();
+                        }
+                        else countBadge.Text = Persian.Digits(remainSec);
+                    };
+                }
+                delayTimer.Start();
+            };
+            Closed += delegate { if (delayTimer != null) delayTimer.Stop(); };
+            return grid;
         }
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); img.Opacity = GadgetAssets.OpacityFactor(Opts, 255); };
-            sOp.Children.Add(sl);
-            root.Children.Add(sOp);
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات MonitorOff", 290, 170, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+            GadgetAssets.ShowSettings(Id, delegate
+            {
+                var root = new StackPanel();
+                var sDel = GadgetAssets.SettingsSection("تاخیر قبل از خاموش شدن نمایشگر");
+                var wp = new WrapPanel();
+                Action rDel = null;
+                int[] vals = { 0, 10, 20, 30 };
+                string[] lbls = { "فوری", "۱۰ ثانیه", "۲۰ ثانیه", "۳۰ ثانیه" };
+                rDel = delegate
+                {
+                    wp.Children.Clear();
+                    for (int i = 0; i < vals.Length; i++)
+                    {
+                        int v = vals[i];
+                        wp.Children.Add(GadgetAssets.SettingsPill(lbls[i], DelaySec == v, delegate
+                        {
+                            Opts["delay"] = v.ToString(CultureInfo.InvariantCulture);
+                            ScheduleSave();
+                            rDel();
+                        }));
+                    }
+                };
+                rDel();
+                sDel.Children.Add(wp);
+                root.Children.Add(sDel);
+
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { Opts["opacity"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); img.Opacity = GadgetAssets.OpacityFactor(Opts, 255); }));
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات MonitorOff", 320, 240, root);
+            });
         }
     }
 
     /// <summary>
     /// Exact native recreation of FlipClip.gadget:
-    /// - 6 physical body themes (sage/ivory/milk/walnut/graphite/midnight) + 9 independent panel colors (pn) + 8 complementary accents (acc)
-    /// - Outer 3px bezel, bottom metallic #clip, header with accent dot + "کلیپ‌بورد" + Persian count, "flip clip" footer
-    /// - Floating 3D metallic trash can SVG sticking out the right gutter (1st click arms red, 2nd click clears unpinned!)
-    /// - Stacked physical flip cards with thin hinge hairline, subtle drop shadow + top highlight, image thumbnails + text, pin/del!
+    /// - 6 physical body themes + 9 independent panel colors (pn) + 8 complementary accents (acc)
+    /// - Floating 3D metallic trash can sticking out right gutter (2-click clear)
+    /// - Complete settings: bg, pn, acc, img (image capture), rows (3..10), cw (148..260), fs (9..15), hist (10..50), opacity
+    /// - Zero DropShadowEffect for zero-lag layered window rendering!
     /// </summary>
     public sealed class FlipClipWidget : UtilityWidget
     {
@@ -113,7 +211,7 @@ namespace NiHubNative
 
         static readonly PanelDef[] Panels = {
             new PanelDef("cream", "کرم", "#f7f3ea", "#ebe4d6", "#23201b", "#776e60", "#d4cbb8", false),
-            new PanelDef("milk", "سفید شیری", "#fcfcfa", "#f0eee9", "#1d2126", "#6d747e", "#dcdaD3", false),
+            new PanelDef("milk", "سفید شیری", "#fcfcfa", "#f0eee9", "#1d2126", "#6d747e", "#dcdad3", false),
             new PanelDef("slate", "سربی", "#2b323e", "#222832", "#f1f5f9", "#9aa6b8", "#181d25", true),
             new PanelDef("obsidian", "آبسیدین", "#1e2026", "#15171c", "#f4f4f6", "#959aa6", "#0e1014", true),
             new PanelDef("sage", "سبز مریم‌گلی", "#dce3d6", "#ccd6c5", "#1f291d", "#556452", "#b3c0aa", false),
@@ -131,7 +229,7 @@ namespace NiHubNative
         public override string Category { get { return "tools"; } }
         public override bool HasSettings { get { return true; } }
         protected override bool OwnSurface { get { return true; } }
-        protected override Size BaseSize { get { return new Size(GadgetAssets.OptInt(Opts, "cw", 220, 175, 340) + 34, 384); } }
+        protected override Size BaseSize { get { return new Size(CardWidth + 34, 72 + VisibleRows * 39); } }
         protected override int DefaultRow { get { return 19; } }
 
         Grid rootGrid;
@@ -143,13 +241,16 @@ namespace NiHubNative
         Action handler;
         bool clearArmed;
         DispatcherTimer armTimer;
-        Window settingsWin;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string BgKey { get { return GadgetAssets.Opt(Opts, "bg", "sage"); } }
         string PnKey { get { return GadgetAssets.Opt(Opts, "pn", "cream"); } }
         string AccKey { get { return GadgetAssets.Opt(Opts, "acc", "rust"); } }
+        int CardWidth { get { return GadgetAssets.OptInt(Opts, "cw", 220, 148, 300); } }
+        int VisibleRows { get { return GadgetAssets.OptInt(Opts, "rows", 6, 3, 10); } }
         double FontSz { get { return GadgetAssets.OptInt(Opts, "fs", 11, 9, 15); } }
+        int HistLimit { get { return GadgetAssets.OptInt(Opts, "hist", 24, 6, 50); } }
+        bool ShowImages { get { return GadgetAssets.Opt(Opts, "img", "1") != "0"; } }
 
         BodyDef CurBody() { string k = BgKey; foreach (var b in Bodies) if (b.Key == k) return b; return Bodies[0]; }
         PanelDef CurPanel() { string k = PnKey; foreach (var p in Panels) if (p.Key == k) return p; return Panels[0]; }
@@ -164,10 +265,8 @@ namespace NiHubNative
             rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
 
-            // Main physical flip-clip body (left column)
             var mainWrap = new Grid { Margin = new Thickness(0, 0, 0, 6) };
 
-            // Bottom metallic #clip foot sticking out underneath
             clipFoot = new Border
             {
                 Width = 54, Height = 8,
@@ -183,7 +282,8 @@ namespace NiHubNative
             {
                 CornerRadius = new CornerRadius(15),
                 Padding = new Thickness(3),
-                Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 4, Opacity = 0.35, Color = Colors.Black }
+                BorderBrush = new SolidColorBrush(Color.FromArgb(120, 0, 0, 0)),
+                BorderThickness = new Thickness(1)
             };
 
             bodyInner = new Border
@@ -196,7 +296,6 @@ namespace NiHubNative
 
             var dock = new DockPanel { LastChildFill = true };
 
-            // Header: accent dot + "کلیپ‌بورد" + count badge
             var head = new DockPanel { Margin = new Thickness(12, 10, 12, 8), MinHeight = 20 };
             headCount = new TextBlock { FontFamily = Theme.Font, FontSize = 10, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(headCount, Dock.Right);
@@ -212,7 +311,6 @@ namespace NiHubNative
             DockPanel.SetDock(head, Dock.Top);
             dock.Children.Add(head);
 
-            // Footer: "flip clip" brand label
             footBrand = new TextBlock
             {
                 Text = "flip clip",
@@ -225,18 +323,18 @@ namespace NiHubNative
             DockPanel.SetDock(footBrand, Dock.Bottom);
             dock.Children.Add(footBrand);
 
-            // Stacked physical flip cards list (all items scrollable!)
             list = new StackPanel { Margin = new Thickness(8, 2, 8, 4) };
             var sv = new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
             dock.Children.Add(sv);
 
             bodyInner.Child = dock;
+            GadgetAssets.SetRoundClip(bodyInner, 12);
             bodyFrame.Child = bodyInner;
+            GadgetAssets.SetRoundClip(bodyFrame, 15);
             mainWrap.Children.Add(bodyFrame);
             Grid.SetColumn(mainWrap, 0);
             rootGrid.Children.Add(mainWrap);
 
-            // Floating 3D metallic trash can SVG sticking out the right gutter (exact FlipClip signature!)
             trashHost = new Border
             {
                 Width = 28, Height = 34,
@@ -246,8 +344,7 @@ namespace NiHubNative
                 Margin = new Thickness(-2, 18, 0, 0),
                 BorderThickness = new Thickness(0, 1, 1, 1),
                 Cursor = Cursors.Hand,
-                ToolTip = "پاک کردن موارد غیرسنجاق‌شده (دو بار کلیک)",
-                Effect = new DropShadowEffect { BlurRadius = 6, ShadowDepth = 2, Opacity = 0.35, Color = Colors.Black }
+                ToolTip = "پاک کردن موارد غیرسنجاق‌شده (دو بار کلیک)"
             };
             var trashCanvas = new Canvas { Width = 18, Height = 20, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             trashLidPath = new System.Windows.Shapes.Path
@@ -289,7 +386,7 @@ namespace NiHubNative
             Grid.SetColumn(trashHost, 1);
             rootGrid.Children.Add(trashHost);
 
-            handler = delegate { Dispatcher.BeginInvoke(new Action(Render)); };
+            handler = delegate { Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Render)); };
             ClipboardHub.Changed += handler;
             Closed += delegate { ClipboardHub.Changed -= handler; };
 
@@ -336,6 +433,7 @@ namespace NiHubNative
             headCount.Foreground = GadgetAssets.HexBrush(b.Muted);
             footBrand.Foreground = GadgetAssets.HexBrush(b.Muted);
             ApplyTrashVisual();
+            ApplyScale();
         }
 
         void Render()
@@ -343,10 +441,10 @@ namespace NiHubNative
             list.Children.Clear();
             var pn = CurPanel();
             Color acc = CurAcc();
-            ClipItem[] items = ClipboardHub.SnapshotItems();
-            headCount.Text = Persian.Digits(items.Length) + " مورد";
+            var items = ClipboardHub.Snapshot(HistLimit, ShowImages);
+            headCount.Text = Persian.Digits(items.Count) + " مورد";
 
-            if (items.Length == 0)
+            if (items.Count == 0)
             {
                 list.Children.Add(new TextBlock
                 {
@@ -366,7 +464,6 @@ namespace NiHubNative
                 ClipItem captured = item;
                 var cardGrid = new Grid();
 
-                // Center flip-card hinge hairline across card!
                 var hinge = new Border
                 {
                     Height = 1,
@@ -378,7 +475,6 @@ namespace NiHubNative
 
                 var row = new DockPanel { Margin = new Thickness(7, 5, 7, 5) };
 
-                // Index pill badge
                 var numBadge = new Border
                 {
                     Width = 17, Height = 17,
@@ -397,7 +493,6 @@ namespace NiHubNative
                 DockPanel.SetDock(numBadge, Dock.Left);
                 row.Children.Add(numBadge);
 
-                // Action buttons (Pin + Delete)
                 var acts = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var pin = new TextBlock
                 {
@@ -421,12 +516,12 @@ namespace NiHubNative
 
                 if (captured.IsImage)
                 {
-                    var bmp = GadgetAssets.LoadPath(captured.ImagePath);
+                    var bmp = GadgetAssets.LoadFileSized(captured.ImagePath, 96);
                     var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                     if (bmp != null)
                     {
                         var thumb = new Image { Source = bmp, Width = 38, Height = 26, Stretch = Stretch.UniformToFill, Margin = new Thickness(0, 0, 6, 0) };
-                        RenderOptions.SetBitmapScalingMode(thumb, BitmapScalingMode.HighQuality);
+                        RenderOptions.SetBitmapScalingMode(thumb, BitmapScalingMode.Linear);
                         sp.Children.Add(new Border { CornerRadius = new CornerRadius(4), ClipToBounds = true, Child = thumb });
                     }
                     sp.Children.Add(new TextBlock { Text = captured.Text ?? "تصویر", FontFamily = Theme.Font, FontSize = FontSz - 0.5, Foreground = GadgetAssets.HexBrush(pn.Ink), VerticalAlignment = VerticalAlignment.Center });
@@ -458,7 +553,6 @@ namespace NiHubNative
                     Margin = new Thickness(0, 0, 0, 5),
                     Cursor = Cursors.Hand,
                     ToolTip = captured.Text,
-                    Effect = new DropShadowEffect { BlurRadius = 3, ShadowDepth = 1.5, Opacity = 0.18, Color = Colors.Black },
                     Child = cardGrid
                 };
                 card.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
@@ -473,82 +567,88 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-
-            var sBg = GadgetAssets.SettingsSection("بدنه (۶ رنگ فیزیکی)");
-            var wpBg = new WrapPanel();
-            Action rBg = null;
-            rBg = delegate
+            GadgetAssets.ShowSettings(Id, delegate
             {
-                wpBg.Children.Clear();
-                foreach (var b in Bodies)
-                {
-                    var cb = b;
-                    wpBg.Children.Add(GadgetAssets.SettingsPill(cb.Name, BgKey == cb.Key, delegate { Opts["bg"] = cb.Key; ScheduleSave(); ApplySkin(); Render(); rBg(); }));
-                }
-            };
-            rBg();
-            sBg.Children.Add(wpBg);
-            root.Children.Add(sBg);
+                var root = new StackPanel();
 
-            var sPn = GadgetAssets.SettingsSection("رنگ پنل کارت‌ها (۹ رنگ مستقل)");
-            var wpPn = new WrapPanel();
-            Action rPn = null;
-            rPn = delegate
-            {
-                wpPn.Children.Clear();
-                foreach (var p in Panels)
+                var sBg = GadgetAssets.SettingsSection("پس‌زمینه بدنه (۶ رنگ فیزیکی)");
+                var wpBg = new WrapPanel();
+                Action rBg = null;
+                rBg = delegate
                 {
-                    var cp = p;
-                    wpPn.Children.Add(GadgetAssets.SettingsPill(cp.Name, PnKey == cp.Key, delegate { Opts["pn"] = cp.Key; ScheduleSave(); Render(); rPn(); }));
-                }
-            };
-            rPn();
-            sPn.Children.Add(wpPn);
-            root.Children.Add(sPn);
-
-            var sAcc = GadgetAssets.SettingsSection("رنگ لهجه");
-            var wpAcc = new WrapPanel();
-            Action rAcc = null;
-            rAcc = delegate
-            {
-                wpAcc.Children.Clear();
-                for (int i = 0; i < AccKeys.Length; i++)
-                {
-                    string k = AccKeys[i];
-                    bool sel = AccKey == k;
-                    var btn = new Button
+                    wpBg.Children.Clear();
+                    foreach (var b in Bodies)
                     {
-                        Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6),
-                        Background = GadgetAssets.HexBrush(AccHex[i]),
-                        BorderBrush = sel ? Brushes.White : GadgetAssets.HexBrush("#ffffff", 70),
-                        BorderThickness = new Thickness(sel ? 2.5 : 1), Cursor = Cursors.Hand
-                    };
-                    btn.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); Render(); rAcc(); };
-                    wpAcc.Children.Add(btn);
-                }
-            };
-            rAcc();
-            sAcc.Children.Add(wpAcc);
-            root.Children.Add(sAcc);
+                        var cb = b;
+                        wpBg.Children.Add(GadgetAssets.SettingsPill(cb.Name, BgKey == cb.Key, delegate { Opts["bg"] = cb.Key; ScheduleSave(); ApplySkin(); Render(); rBg(); }));
+                    }
+                };
+                rBg();
+                sBg.Children.Add(wpBg);
+                root.Children.Add(sBg);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(sl);
-            root.Children.Add(sOp);
+                var sPn = GadgetAssets.SettingsSection("رنگ پنل کارت‌ها (۹ رنگ مستقل)");
+                var wpPn = new WrapPanel();
+                Action rPn = null;
+                rPn = delegate
+                {
+                    wpPn.Children.Clear();
+                    foreach (var p in Panels)
+                    {
+                        var cp = p;
+                        wpPn.Children.Add(GadgetAssets.SettingsPill(cp.Name, PnKey == cp.Key, delegate { Opts["pn"] = cp.Key; ScheduleSave(); Render(); rPn(); }));
+                    }
+                };
+                rPn();
+                sPn.Children.Add(wpPn);
+                root.Children.Add(sPn);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات FlipClip", 340, 440, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sAcc = GadgetAssets.SettingsSection("رنگ تأکید");
+                var wpAcc = new WrapPanel();
+                Action rAcc = null;
+                rAcc = delegate
+                {
+                    wpAcc.Children.Clear();
+                    for (int i = 0; i < AccKeys.Length; i++)
+                    {
+                        string k = AccKeys[i];
+                        wpAcc.Children.Add(GadgetAssets.SettingsSwatch(AccHex[i], AccKey == k, delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); Render(); rAcc(); }));
+                    }
+                };
+                rAcc();
+                sAcc.Children.Add(wpAcc);
+                root.Children.Add(sAcc);
+
+                root.Children.Add(GadgetAssets.SettingsToggle("ثبت عکس‌های کلیپ‌بورد", ShowImages, on => { Opts["img"] = on ? "1" : "0"; ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("تعداد ردیف نمایش", 3, 10, VisibleRows, 1,
+                    v => Persian.Digits((int)Math.Round(v)) + " ردیف",
+                    v => { Opts["rows"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplyScale(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("عرض ویجت (پیکسل)", 148, 300, CardWidth, 4,
+                    v => Persian.Digits((int)Math.Round(v)) + " px",
+                    v => { Opts["cw"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplyScale(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("اندازهٔ فونت", 9, 15, FontSz, 1,
+                    v => Persian.Digits((int)Math.Round(v)),
+                    v => { Opts["fs"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("سقف تاریخچه", 6, 50, HistLimit, 2,
+                    v => Persian.Digits((int)Math.Round(v)) + " مورد",
+                    v => { Opts["hist"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { Opts["opacity"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات FlipClip", 360, 560, root);
+            });
         }
     }
 
     /// <summary>
-    /// Exact native recreation of RetroClip.gadget (217x228):
-    /// CRT phosphor clipboard with scanlines, glowing accent border, monospace counter,
-    /// image thumbnails + text, pin/del, 2-click clear, 7 CRT themes + 8 neon accents!
+    /// Exact native recreation of RetroClip.gadget:
+    /// CRT phosphor clipboard with scanlines, full settings (bg, acc, img, rows, cw, fs, hist, opacity).
     /// </summary>
     public sealed class RetroClipWidget : UtilityWidget
     {
@@ -563,18 +663,22 @@ namespace NiHubNative
         public override string Category { get { return "tools"; } }
         public override bool HasSettings { get { return true; } }
         protected override bool OwnSurface { get { return true; } }
-        protected override Size BaseSize { get { return new Size(217, 228); } }
+        protected override Size BaseSize { get { return new Size(CardWidth, 46 + VisibleRows * 32); } }
         protected override int DefaultRow { get { return 20; } }
 
         Border crtFrame;
         TextBlock titleTxt, countTxt, clrTxt;
         StackPanel list;
         Action handler;
-        Window settingsWin;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string ThKey { get { return GadgetAssets.Opt(Opts, "bg", "crt"); } }
         string AccKey { get { return GadgetAssets.Opt(Opts, "acc", "cyan"); } }
+        int CardWidth { get { return GadgetAssets.OptInt(Opts, "cw", 217, 160, 300); } }
+        int VisibleRows { get { return GadgetAssets.OptInt(Opts, "rows", 6, 3, 10); } }
+        double FontSz { get { return GadgetAssets.OptInt(Opts, "fs", 10, 9, 15); } }
+        int HistLimit { get { return GadgetAssets.OptInt(Opts, "hist", 24, 6, 50); } }
+        bool ShowImages { get { return GadgetAssets.Opt(Opts, "img", "1") != "0"; } }
 
         Color CurAcc() { int i = Array.IndexOf(AccKeys, AccKey); return GadgetAssets.Hex(i >= 0 ? AccHex[i] : AccHex[0]); }
 
@@ -585,7 +689,6 @@ namespace NiHubNative
             ClipboardHub.Initialize(Store);
             crtFrame = new Border
             {
-                Width = 217, Height = 228,
                 CornerRadius = new CornerRadius(10),
                 BorderThickness = new Thickness(1.5),
                 FlowDirection = FlowDirection.LeftToRight,
@@ -616,7 +719,6 @@ namespace NiHubNative
             dock.Children.Add(sv);
             layers.Children.Add(dock);
 
-            // Subtle CRT scanline overlay
             var scan = new Border { IsHitTestVisible = false, Opacity = 0.14 };
             var scanBrush = new DrawingBrush
             {
@@ -625,12 +727,13 @@ namespace NiHubNative
                 ViewportUnits = BrushMappingMode.Absolute,
                 Drawing = new GeometryDrawing(Brushes.Black, null, new RectangleGeometry(new Rect(0, 0, 4, 1)))
             };
+            scanBrush.Freeze();
             scan.Background = scanBrush;
             layers.Children.Add(scan);
 
             crtFrame.Child = layers;
 
-            handler = delegate { Dispatcher.BeginInvoke(new Action(Render)); };
+            handler = delegate { Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Render)); };
             ClipboardHub.Changed += handler;
             Closed += delegate { ClipboardHub.Changed -= handler; };
             ApplySkin();
@@ -644,12 +747,16 @@ namespace NiHubNative
         {
             int ti = Math.Max(0, Array.IndexOf(ThKeys, ThKey));
             Color acc = CurAcc();
+            crtFrame.Width = CardWidth;
+            crtFrame.Height = 46 + VisibleRows * 32;
+            GadgetAssets.SetRoundClip(crtFrame, 10);
             crtFrame.Background = GadgetAssets.HexBrush(ThBg[ti]);
             crtFrame.BorderBrush = new SolidColorBrush(Color.FromArgb(165, acc.R, acc.G, acc.B));
             crtFrame.Opacity = GadgetAssets.OpacityFactor(Opts, 245);
             titleTxt.Foreground = new SolidColorBrush(acc);
             countTxt.Foreground = new SolidColorBrush(Color.FromArgb(180, acc.R, acc.G, acc.B));
             clrTxt.Foreground = new SolidColorBrush(acc);
+            ApplyScale();
         }
 
         void Render()
@@ -658,10 +765,10 @@ namespace NiHubNative
             Color acc = CurAcc();
             bool isLight = ThKey == "paper";
             var ink = GadgetAssets.HexBrush(isLight ? "#1b2028" : "#e2f1f8");
-            ClipItem[] items = ClipboardHub.SnapshotItems();
-            countTxt.Text = items.Length.ToString("00", CultureInfo.InvariantCulture);
+            var items = ClipboardHub.Snapshot(HistLimit, ShowImages);
+            countTxt.Text = items.Count.ToString("00", CultureInfo.InvariantCulture);
 
-            if (items.Length == 0)
+            if (items.Count == 0)
             {
                 list.Children.Add(new TextBlock { Text = "> BUFFER EMPTY_", FontFamily = new FontFamily("Consolas"), FontSize = 10.5, Foreground = new SolidColorBrush(acc), Margin = new Thickness(0, 20, 0, 0) });
                 return;
@@ -679,7 +786,7 @@ namespace NiHubNative
                 {
                     Text = "> " + (captured.IsImage ? "[IMG] " : "") + (captured.Text ?? "").Replace("\r", " ").Replace("\n", " "),
                     FontFamily = new FontFamily("Consolas, Segoe UI"),
-                    FontSize = 10,
+                    FontSize = FontSz,
                     Foreground = ink,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     VerticalAlignment = VerticalAlignment.Center
@@ -703,132 +810,324 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sT = GadgetAssets.SettingsSection("پوسته CRT");
-            var wpT = new WrapPanel();
-            Action rT = null;
-            rT = delegate
+            GadgetAssets.ShowSettings(Id, delegate
             {
-                wpT.Children.Clear();
-                for (int i = 0; i < ThKeys.Length; i++)
+                var root = new StackPanel();
+                var sT = GadgetAssets.SettingsSection("پس‌زمینه CRT");
+                var wpT = new WrapPanel();
+                Action rT = null;
+                rT = delegate
                 {
-                    string k = ThKeys[i];
-                    wpT.Children.Add(GadgetAssets.SettingsPill(ThNames[i], ThKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); Render(); rT(); }));
-                }
-            };
-            rT();
-            sT.Children.Add(wpT);
-            root.Children.Add(sT);
+                    wpT.Children.Clear();
+                    for (int i = 0; i < ThKeys.Length; i++)
+                    {
+                        string k = ThKeys[i];
+                        wpT.Children.Add(GadgetAssets.SettingsPill(ThNames[i], ThKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); Render(); rT(); }));
+                    }
+                };
+                rT();
+                sT.Children.Add(wpT);
+                root.Children.Add(sT);
 
-            var sA = GadgetAssets.SettingsSection("رنگ فسفری");
-            var wpA = new WrapPanel();
-            Action rA = null;
-            rA = delegate
-            {
-                wpA.Children.Clear();
-                for (int i = 0; i < AccKeys.Length; i++)
+                var sA = GadgetAssets.SettingsSection("رنگ نئون");
+                var wpA = new WrapPanel();
+                Action rA = null;
+                rA = delegate
                 {
-                    string k = AccKeys[i];
-                    bool sel = AccKey == k;
-                    var btn = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccHex[i]), BorderBrush = sel ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(sel ? 2.5 : 1), Cursor = Cursors.Hand };
-                    btn.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); Render(); rA(); };
-                    wpA.Children.Add(btn);
-                }
-            };
-            rA();
-            sA.Children.Add(wpA);
-            root.Children.Add(sA);
+                    wpA.Children.Clear();
+                    for (int i = 0; i < AccKeys.Length; i++)
+                    {
+                        string k = AccKeys[i];
+                        wpA.Children.Add(GadgetAssets.SettingsSwatch(AccHex[i], AccKey == k, delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); Render(); rA(); }));
+                    }
+                };
+                rA();
+                sA.Children.Add(wpA);
+                root.Children.Add(sA);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات RetroClip", 320, 320, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                root.Children.Add(GadgetAssets.SettingsToggle("ثبت عکس‌های کلیپ‌بورد", ShowImages, on => { Opts["img"] = on ? "1" : "0"; ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("تعداد ردیف", 3, 10, VisibleRows, 1,
+                    v => Persian.Digits((int)Math.Round(v)) + " ردیف",
+                    v => { Opts["rows"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("عرض ویجت (پیکسل)", 160, 300, CardWidth, 4,
+                    v => Persian.Digits((int)Math.Round(v)) + " px",
+                    v => { Opts["cw"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("اندازهٔ فونت", 9, 15, FontSz, 1,
+                    v => Persian.Digits((int)Math.Round(v)),
+                    v => { Opts["fs"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("سقف تاریخچه", 6, 50, HistLimit, 2,
+                    v => Persian.Digits((int)Math.Round(v)) + " مورد",
+                    v => { Opts["hist"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 245, 60, 255), 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { Opts["opacity"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات RetroClip", 340, 520, root);
+            });
         }
     }
 
     /// <summary>
-    /// Exact native recreation of MagneticDock.gadget:
-    /// - Floating translucent macOS-style pill (#bar: glass / dark / solid)
-    /// - ZERO borders, boxes, circles, or masks behind app icons — crisp 256px icons with ONLY soft DropShadowEffect!
-    /// - Smooth Gaussian magnetic fisheye magnification as the pointer moves across icons!
-    /// - Floating dark pill tooltip above hovered icon!
-    /// - Drag & drop files/shortcuts onto the dock + right-click remove/reveal + full Settings!
+    /// High-performance 60 FPS native recreation of MagneticDock.gadget:
+    /// - 0.00% idle CPU: CompositionTarget.Rendering subscribes ONLY while hovered/animating and unsubscribes on settle!
+    /// - ZERO DropShadowEffect / ZERO layout Measure() on MouseMove: pure GPU ScaleTransform + TranslateTransform!
+    /// - Reads/writes exact legacy Opts["items"] JSON (supports user's GadgetHub shortcuts + bundled icons/ PNGs!)
+    /// - Drag-to-reorder on the bar + drag outside (>36px) turns bar red ("رها کن تا حذف شود") to delete!
+    /// - Drag-and-drop files/.lnk/.exe/folders directly from Desktop/Explorer!
+    /// - Complete Settings: theme (glass/dark/solid), panel opacity (op 40..255), icon size (32..104), slot count (3..12),
+    ///   labels toggle, Start Menu apps picker (Get-StartApps async), per-slot editor (label/target/browse/emoji/move/delete), Reset!
     /// </summary>
     public sealed class DockWidget : UtilityWidget
     {
+        const string Folder = "MagneticDock.gadget";
+        const double MaxScale = 1.52;
+        const double Sigma = 1.15;
+        static readonly Brush HitCatchBrush = CreateHitCatchBrush();
+        static Brush CreateHitCatchBrush() { var b = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); b.Freeze(); return b; }
+
+        public sealed class DockItem
+        {
+            public string Label = "";
+            public string Target = "";
+            public string Emoji = "";
+            public string IconFile = "";
+        }
+
+        sealed class SlotVisual
+        {
+            public int Index;
+            public DockItem Item;
+            public Border HitHost;
+            public ScaleTransform Scale;
+            public TranslateTransform Translate;
+            public Image IconImg;
+            public TextBlock EmojiTxt;
+            public double CurScale = 1.0;
+            public double CurLift = 0.0;
+            public double CurShiftX = 0.0;
+            public int LastZ;
+            public double BaseCenterX;
+        }
+
         public override string Id { get { return "dock"; } }
         public override string Title { get { return "Magnetic Dock"; } }
         public override string Category { get { return "tools"; } }
         public override bool HasSettings { get { return true; } }
         protected override bool OwnSurface { get { return true; } }
-        protected override Size BaseSize { get { return ComputeBaseSize(); } }
+        protected override Size BaseSize { get { return ComputeSize(); } }
         protected override int DefaultRow { get { return 21; } }
-
-        sealed class IconSlot
-        {
-            public DockEntry Entry;
-            public Border HitWrap;
-            public Image Img;
-            public ScaleTransform Scale;
-            public TranslateTransform Shift;
-            public double TargetScale = 1.0;
-            public double CurrentScale = 1.0;
-        }
 
         Grid rootGrid;
         Border barPill, tipPill;
+        TranslateTransform tipShift;
         TextBlock tipTxt;
-        StackPanel row;
-        readonly List<DockEntry> entries = new List<DockEntry>();
-        readonly List<IconSlot> slots = new List<IconSlot>();
-        bool mouseInside;
-        double mouseX;
-        DispatcherTimer magTimer;
-        Window settingsWin;
+        Canvas iconLayer;
+        readonly List<SlotVisual> slots = new List<SlotVisual>();
+        List<DockItem> items;
+
+        // Demand-driven animation state (0% CPU when settled!)
+        bool animating;
+        double pointerX = -9999;
+        bool pointerInside;
+        int lastTipIdx = -1;
+        bool trashMode;
+        long lastFrameTicks;
+        double[] targetScalesBuf = new double[16];
+        double[] extraWidthsBuf = new double[16];
+        double[] targetShiftXBuf = new double[16];
+
+        // Drag-to-reorder / drag-outside-to-delete state
+        int dragIdx = -1;
+        Point dragStartPt;
+        bool dragActive;
+
+        // Cached Start Menu apps (loaded once off UI thread)
+        static List<KeyValuePair<string, string>> cachedStartApps;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
-        string ThemeKey { get { return GadgetAssets.Opt(Opts, "theme", "glass"); } }
-        int IconSize { get { return GadgetAssets.OptInt(Opts, "size", 48, 32, 68); } }
+        string ThKey { get { return GadgetAssets.Opt(Opts, "theme", "glass"); } }
+        int IconSize { get { return GadgetAssets.OptInt(Opts, "size", 46, 32, 104); } }
+        int SlotCount { get { return GadgetAssets.OptInt(Opts, "n", Math.Max(3, Math.Min(12, EnsureItems().Count)), 3, 12); } }
+        int PanelOp { get { return GadgetAssets.OptInt(Opts, "op", GadgetAssets.OptInt(Opts, "opacity", 175, 40, 255), 40, 255); } }
+        bool ShowLabels { get { return GadgetAssets.Opt(Opts, "labels", "1") != "0"; } }
 
-        List<DockEntry> EnsureEntries()
+        static readonly DockItem[] DefaultItems = {
+            new DockItem { Label = "فایل‌ها", Target = "explorer.exe", Emoji = "📁" },
+            new DockItem { Label = "مرورگر", Target = "msedge.exe", Emoji = "🌐" },
+            new DockItem { Label = "تنظیمات", Target = "ms-settings:", Emoji = "⚙" },
+            new DockItem { Label = "ترمینال", Target = "wt.exe", Emoji = "💻" },
+            new DockItem { Label = "یادداشت", Target = "notepad.exe", Emoji = "📝" },
+            new DockItem { Label = "ماشین‌حساب", Target = "calc.exe", Emoji = "🧮" }
+        };
+
+        public DockWidget(NativeStore store) : base(store) { }
+
+        double CellStride { get { return IconSize + Math.Max(8, Math.Round(IconSize * 0.22)); } }
+        double BarPadX { get { return Math.Max(14, Math.Round(IconSize * 0.42)); } }
+        double BarHeight { get { return IconSize + 18; } }
+        double TopHeadroom { get { return Math.Round(IconSize * (MaxScale - 1.0)) + 34; } }
+
+        Size ComputeSize()
         {
-            if (entries.Count > 0) return entries;
-            string saved = GadgetAssets.Opt(Opts, "dock_entries", "");
-            if (!String.IsNullOrWhiteSpace(saved))
-            {
-                foreach (string line in saved.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string[] parts = line.Split('\t');
-                    if (parts.Length >= 2)
-                        entries.Add(new DockEntry { Label = parts[0], Path = parts[1], Arguments = parts.Length > 2 ? parts[2] : "" });
-                }
-            }
-            if (entries.Count == 0)
-            {
-                var found = ShellIcons.DiscoverDesktopShortcuts(12);
-                if (found.Count > 0) entries.AddRange(found);
-                else entries.AddRange(ShellIcons.DefaultSystemEntries());
-            }
-            return entries;
+            int count = Math.Max(1, VisibleItems().Count);
+            double w = count * CellStride + BarPadX * 2 + 24;
+            double h = BarHeight + TopHeadroom + 10;
+            return new Size(Math.Max(220, w), Math.Max(92, h));
         }
 
-        void SaveEntries()
+        List<DockItem> EnsureItems()
         {
-            var lines = new List<string>();
-            foreach (var e in entries) lines.Add((e.Label ?? "") + "\t" + (e.Path ?? "") + "\t" + (e.Arguments ?? ""));
-            Opts["dock_entries"] = String.Join("\n", lines.ToArray());
+            if (items != null) return items;
+            items = new List<DockItem>();
+
+            // 1. Primary: exact legacy MagneticDock JSON array Opts["items"]
+            string json = GadgetAssets.Opt(Opts, "items", "");
+            if (!String.IsNullOrEmpty(json))
+            {
+                items = ParseItemsJson(json);
+            }
+
+            // 2. Fallback: legacy native pipe-delimited Opts["dock_entries"]
+            if (items.Count == 0)
+            {
+                string raw = GadgetAssets.Opt(Opts, "dock_entries", "");
+                if (!String.IsNullOrEmpty(raw))
+                {
+                    foreach (string line in raw.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var parts = line.Split('|');
+                        if (parts.Length >= 2)
+                            items.Add(new DockItem { Label = parts[0].Trim(), Target = parts[1].Trim() });
+                    }
+                }
+            }
+
+            // 2b. If still only default/empty items, check user's existing GadgetHub settings (read-only) so their exact 11 MagneticDock shortcuts & ic_*.png icons carry over!
+            bool looksGeneric = items.Count == 0 || (items.Count == 6 && items[0].Target == "explorer.exe" && String.IsNullOrEmpty(items[0].IconFile));
+            if (looksGeneric)
+            {
+                var imported = TryReadLegacyDockItems();
+                if (imported != null && imported.Count > 0)
+                {
+                    items = imported;
+                    Opts["n"] = Math.Min(12, Math.Max(3, items.Count)).ToString(CultureInfo.InvariantCulture);
+                    SaveItems();
+                }
+            }
+
+            // 3. Default items if still empty
+            if (items.Count == 0)
+            {
+                foreach (var d in DefaultItems)
+                    items.Add(new DockItem { Label = d.Label, Target = d.Target, Emoji = d.Emoji });
+            }
+            return items;
+        }
+
+        List<DockItem> VisibleItems()
+        {
+            var all = EnsureItems();
+            int lim = GadgetAssets.OptInt(Opts, "n", Math.Max(3, Math.Min(12, all.Count)), 3, 12);
+            var list = new List<DockItem>();
+            for (int i = 0; i < all.Count && list.Count < lim; i++)
+            {
+                if (!String.IsNullOrWhiteSpace(all[i].Target) || !String.IsNullOrWhiteSpace(all[i].Label))
+                    list.Add(all[i]);
+            }
+            if (list.Count == 0 && all.Count > 0) list.Add(all[0]);
+            return list;
+        }
+
+        void SaveItems()
+        {
+            if (items == null) return;
+            Opts["items"] = SerializeItemsJson(items);
+            Opts["n"] = Math.Max(3, Math.Min(12, items.Count)).ToString(CultureInfo.InvariantCulture);
             ScheduleSave();
         }
 
-        Size ComputeBaseSize()
+        static List<DockItem> ParseItemsJson(string json)
         {
-            int cnt = Math.Max(4, Math.Min(16, EnsureEntries().Count));
-            int sz = IconSize;
-            double w = Math.Max(320, cnt * (sz + 14) + 34);
-            return new Size(w, sz + 58);
+            var list = new List<DockItem>();
+            if (String.IsNullOrWhiteSpace(json)) return list;
+            foreach (Match m in Regex.Matches(json, @"\{[^{}]*\}"))
+            {
+                string obj = m.Value;
+                var it = new DockItem
+                {
+                    Label = ReadJsonField(obj, "label"),
+                    Target = ReadJsonField(obj, "target"),
+                    Emoji = ReadJsonField(obj, "emoji"),
+                    IconFile = ReadJsonField(obj, "icon")
+                };
+                if (!String.IsNullOrEmpty(it.Target) || !String.IsNullOrEmpty(it.Label))
+                    list.Add(it);
+            }
+            return list;
         }
 
-        public DockWidget(NativeStore store) : base(store)
+        static string ReadJsonField(string obj, string key)
+        {
+            var m = Regex.Match(obj, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            if (!m.Success) return "";
+            return UnescapeJson(m.Groups[1].Value);
+        }
+
+        static string UnescapeJson(string s)
+        {
+            if (String.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\' && i + 1 < s.Length)
+                {
+                    char n = s[++i];
+                    if (n == 'n') sb.Append('\n');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 't') sb.Append('\t');
+                    else if (n == 'u' && i + 4 < s.Length)
+                    {
+                        int code;
+                        if (int.TryParse(s.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                        { sb.Append((char)code); i += 4; }
+                    }
+                    else sb.Append(n);
+                }
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        static string EscapeJson(string s)
+        {
+            if (String.IsNullOrEmpty(s)) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+        }
+
+        static string SerializeItemsJson(List<DockItem> list)
+        {
+            var sb = new StringBuilder();
+            sb.Append('[');
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var it = list[i];
+                sb.Append("{\"label\":\"").Append(EscapeJson(it.Label))
+                  .Append("\",\"target\":\"").Append(EscapeJson(it.Target))
+                  .Append("\",\"emoji\":\"").Append(EscapeJson(it.Emoji))
+                  .Append("\",\"icon\":\"").Append(EscapeJson(it.IconFile)).Append("\"}");
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        protected override UIElement BuildContent()
         {
             AllowDrop = true;
             DragOver += delegate(object s, DragEventArgs e)
@@ -836,317 +1135,875 @@ namespace NiHubNative
                 e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
                 e.Handled = true;
             };
-            Drop += OnDropFiles;
-        }
-
-        protected override void PopulateContextMenu(ContextMenu menu)
-        {
-            menu.Items.Add(MenuOption("افزودن فایل / برنامه به داک…", AddViaDialog));
-            menu.Items.Add(MenuOption("همگام‌سازی با میانبرهای دسکتاپ", delegate
+            Drop += delegate(object s, DragEventArgs e)
             {
-                entries.Clear();
-                var found = ShellIcons.DiscoverDesktopShortcuts(12);
-                entries.AddRange(found.Count > 0 ? found : ShellIcons.DefaultSystemEntries());
-                SaveEntries();
-                Render();
-            }));
-        }
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files == null || files.Length == 0) return;
+                var list = EnsureItems();
+                foreach (string f in files)
+                {
+                    if (list.Count >= 12) break;
+                    string name = IOPath.GetFileNameWithoutExtension(f);
+                    if (String.IsNullOrWhiteSpace(name)) name = f;
+                    list.Add(new DockItem { Label = name, Target = f });
+                }
+                SaveItems();
+                RebuildIcons();
+                ApplyScale();
+            };
 
-        protected override UIElement BuildContent()
-        {
-            rootGrid = new Grid { FlowDirection = FlowDirection.LeftToRight };
+            rootGrid = new Grid
+            {
+                FlowDirection = FlowDirection.LeftToRight,
+                Background = Brushes.Transparent,
+                ClipToBounds = false
+            };
 
-            // Floating dark pill tooltip above hovered icon (exact MagneticDock)
+            // Floating tooltip pill — moves PURELY via TranslateTransform (ZERO layout pass on MouseMove!)
+            tipShift = new TranslateTransform(0, 0);
             tipPill = new Border
             {
-                Background = GadgetAssets.HexBrush("#0f141e", 225),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(9, 3, 9, 3),
+                Background = GadgetAssets.HexBrush("#0f172a", 232),
                 BorderBrush = GadgetAssets.HexBrush("#ffffff", 48),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(9, 3, 9, 3),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 4, 0, 0),
+                Opacity = 0,
                 Visibility = Visibility.Collapsed,
                 IsHitTestVisible = false,
-                Effect = new DropShadowEffect { BlurRadius = 8, ShadowDepth = 2, Opacity = 0.4, Color = Colors.Black }
+                RenderTransform = tipShift
             };
-            tipTxt = new TextBlock { FontFamily = Theme.Font, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
+            tipTxt = new TextBlock
+            {
+                FontFamily = Theme.Font,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White
+            };
             tipPill.Child = tipTxt;
 
-            // Translucent floating pill bar docked at the bottom so magnified icons can rise cleanly above it!
+            // Translucent dock pill (#bar — NO DropShadowEffect, opacity strictly on pill background!)
             barPill = new Border
             {
                 CornerRadius = new CornerRadius(18),
                 BorderThickness = new Thickness(1),
-                VerticalAlignment = VerticalAlignment.Bottom,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(8, 30, 8, 6),
-                Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Opacity = 0.38, Color = Colors.Black }
-            };
-
-            row = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Bottom,
-                HorizontalAlignment = HorizontalAlignment.Center
+                Margin = new Thickness(10, 0, 10, 8)
             };
-            barPill.Child = row;
 
-            barPill.MouseMove += delegate(object s, MouseEventArgs e)
+            // Continuous alpha=1/255 hit-catch surface across icons + upward zoom band so Windows WS_EX_LAYERED
+            // NEVER drops MouseEnter/MouseLeave between icons or above the pill!
+            iconLayer = new Canvas
             {
-                mouseInside = true;
-                mouseX = e.GetPosition(row).X;
-                UpdateTargets();
-            };
-            barPill.MouseLeave += delegate
-            {
-                mouseInside = false;
-                tipPill.Visibility = Visibility.Collapsed;
-                UpdateTargets();
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(10, 0, 10, 8),
+                ClipToBounds = false,
+                Background = HitCatchBrush
             };
 
             rootGrid.Children.Add(barPill);
+            rootGrid.Children.Add(iconLayer);
             rootGrid.Children.Add(tipPill);
 
-            ApplySkin();
-            Render();
+            // Smooth pointer tracking on the continuous iconLayer hit area
+            iconLayer.MouseEnter += delegate(object s, MouseEventArgs e)
+            {
+                pointerInside = true;
+                pointerX = e.GetPosition(iconLayer).X;
+                StartAnim();
+            };
+            iconLayer.MouseMove += OnDockMouseMove;
+            iconLayer.MouseLeave += delegate
+            {
+                if (dragActive) return;
+                pointerInside = false;
+                pointerX = -9999;
+                HideTip();
+                StartAnim(); // smoothly ease icons back to 1.0, then auto-unsubscribe!
+            };
+            iconLayer.MouseLeftButtonUp += OnDockMouseUp;
 
-            magTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-            magTimer.Tick += delegate { StepMagnification(); };
-            IsVisibleChanged += delegate { if (IsVisible) magTimer.Start(); else magTimer.Stop(); };
-            Closed += delegate { magTimer.Stop(); };
-            magTimer.Start();
+            Closed += delegate { StopAnim(); };
+            IsVisibleChanged += delegate { if (!IsVisible) StopAnim(); };
+
+            ApplyBarSkin();
+            RebuildIcons();
             return rootGrid;
         }
 
-        void ApplySkin()
+        void StartAnim()
         {
-            string th = ThemeKey;
-            byte op = (byte)GadgetAssets.OptInt(Opts, "opacity", 220, 60, 255);
-            if (th == "solid")
+            if (animating) return;
+            animating = true;
+            CompositionTarget.Rendering += OnRenderFrame;
+        }
+
+        void StopAnim()
+        {
+            if (!animating) return;
+            animating = false;
+            CompositionTarget.Rendering -= OnRenderFrame;
+        }
+
+        void OnDockMouseMove(object sender, MouseEventArgs e)
+        {
+            Point pt = e.GetPosition(iconLayer);
+            pointerInside = true;
+            pointerX = pt.X;
+            StartAnim();
+
+            if (dragIdx >= 0 && e.LeftButton == MouseButtonState.Pressed)
             {
-                barPill.Background = GadgetAssets.HexBrush("#1c202a", op);
-                barPill.BorderBrush = GadgetAssets.HexBrush("#ffffff", 36);
+                Vector delta = pt - dragStartPt;
+                if (!dragActive && (Math.Abs(delta.X) > 6 || Math.Abs(delta.Y) > 6))
+                {
+                    dragActive = true;
+                    iconLayer.CaptureMouse();
+                }
+                if (dragActive)
+                {
+                    // Drag > 36px away vertically => trash mode ("رها کن تا حذف شود")
+                    bool outside = pt.Y < -36 || pt.Y > iconLayer.Height + 36;
+                    if (outside != trashMode)
+                    {
+                        trashMode = outside;
+                        ApplyBarSkin();
+                    }
+                    if (trashMode)
+                    {
+                        ShowTip("رها کن تا حذف شود", Math.Max(20, Math.Min(iconLayer.Width - 60, pt.X)));
+                    }
+                    else
+                    {
+                        // Live horizontal swap IN-PLACE (ZERO RebuildIcons, ZERO re-extraction!)
+                        int targetIdx = (int)Math.Floor((pt.X - BarPadX) / CellStride);
+                        targetIdx = Math.Max(0, Math.Min(slots.Count - 1, targetIdx));
+                        if (targetIdx != dragIdx && targetIdx >= 0 && targetIdx < items.Count && dragIdx < items.Count && targetIdx < slots.Count && dragIdx < slots.Count)
+                        {
+                            var moved = items[dragIdx];
+                            items.RemoveAt(dragIdx);
+                            items.Insert(targetIdx, moved);
+                            var movedSlot = slots[dragIdx];
+                            slots.RemoveAt(dragIdx);
+                            slots.Insert(targetIdx, movedSlot);
+                            dragIdx = targetIdx;
+                            RelayoutSlotPositions();
+                            SaveItems();
+                        }
+                        if (dragIdx >= 0 && dragIdx < slots.Count)
+                            ShowTip(slots[dragIdx].Item.Label, slots[dragIdx].BaseCenterX);
+                    }
+                }
+                return;
             }
-            else if (th == "dark")
+
+            // Update tooltip without ANY Measure() call!
+            if (ShowLabels && slots.Count > 0)
             {
-                barPill.Background = GadgetAssets.HexBrush("#0c1018", (byte)Math.Min(235, (int)op));
-                barPill.BorderBrush = GadgetAssets.HexBrush("#ffffff", 40);
-            }
-            else // glass
-            {
-                barPill.Background = GadgetAssets.Grad(Color.FromArgb((byte)(op * 0.62), 245, 249, 255), Color.FromArgb((byte)(op * 0.45), 210, 224, 245), 180);
-                barPill.BorderBrush = GadgetAssets.HexBrush("#ffffff", 110);
+                int nearest = -1;
+                double bestD = CellStride * 0.72;
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    double d = Math.Abs(pt.X - slots[i].BaseCenterX);
+                    if (d < bestD) { bestD = d; nearest = i; }
+                }
+                if (nearest >= 0)
+                {
+                    if (nearest != lastTipIdx)
+                    {
+                        lastTipIdx = nearest;
+                        ShowTip(slots[nearest].Item.Label, slots[nearest].BaseCenterX);
+                    }
+                }
+                else if (lastTipIdx >= 0)
+                {
+                    HideTip();
+                }
             }
         }
 
-        void Render()
+        void OnDockMouseUp(object sender, MouseButtonEventArgs e)
         {
-            var list = EnsureEntries();
-            row.Children.Clear();
-            slots.Clear();
-            int sz = IconSize;
+            if (dragIdx < 0) return;
+            int idx = dragIdx;
+            bool wasDrag = dragActive;
+            bool doDelete = trashMode;
+            dragIdx = -1;
+            dragActive = false;
+            trashMode = false;
+            if (iconLayer.IsMouseCaptured) iconLayer.ReleaseMouseCapture();
+            ApplyBarSkin();
+            HideTip();
 
-            foreach (DockEntry entry in list)
+            if (wasDrag)
             {
-                DockEntry captured = entry;
-                ImageSource icon = ShellIcons.Extract(captured.Path);
-                var img = new Image
+                e.Handled = true;
+                if (doDelete && idx >= 0 && idx < items.Count)
                 {
-                    Source = icon,
-                    Width = sz, Height = sz,
-                    Stretch = Stretch.Uniform,
-                    RenderTransformOrigin = new Point(0.5, 1.0),
-                    Effect = new DropShadowEffect { BlurRadius = 7, ShadowDepth = 2.5, Opacity = 0.45, Color = Colors.Black }
-                };
-                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    items.RemoveAt(idx);
+                    SaveItems();
+                    RebuildIcons();
+                    ApplyScale();
+                }
+            }
+        }
+
+        void RelayoutSlotPositions()
+        {
+            double sz = IconSize;
+            double stride = CellStride;
+            double padX = BarPadX;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var sl = slots[i];
+                sl.Index = i;
+                double left = padX + i * stride + (stride - sz) * 0.5;
+                Canvas.SetLeft(sl.HitHost, left);
+                sl.BaseCenterX = left + sz * 0.5;
+            }
+        }
+
+        void ShowTip(string text, double centerX)
+        {
+            if (String.IsNullOrWhiteSpace(text)) { HideTip(); return; }
+            if (tipTxt.Text != text) tipTxt.Text = text;
+            // Fast approximate width (ZERO tipPill.Measure() layout pass!)
+            double approxW = Math.Max(44, text.Length * 6.8 + 20);
+            double x = Math.Max(6, Math.Min(BaseSize.Width - approxW - 6, centerX + 10 - approxW * 0.5));
+            tipShift.X = x;
+            if (tipPill.Visibility != Visibility.Visible) tipPill.Visibility = Visibility.Visible;
+            if (tipPill.Opacity < 0.99) tipPill.Opacity = 1;
+        }
+
+        void HideTip()
+        {
+            lastTipIdx = -1;
+            if (tipPill.Opacity > 0) tipPill.Opacity = 0;
+            if (tipPill.Visibility != Visibility.Collapsed) tipPill.Visibility = Visibility.Collapsed;
+        }
+
+        void OnRenderFrame(object sender, EventArgs e)
+        {
+            if (!IsVisible || slots.Count == 0) { StopAnim(); return; }
+
+            long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            double dt = lastFrameTicks > 0
+                ? Math.Min(0.05, Math.Max(0.004, (double)(nowTicks - lastFrameTicks) / System.Diagnostics.Stopwatch.Frequency))
+                : 0.016;
+            lastFrameTicks = nowTicks;
+            double ease = 1.0 - Math.Exp(-26.0 * dt);
+
+            int count = slots.Count;
+            if (targetScalesBuf.Length < count)
+            {
+                targetScalesBuf = new double[count];
+                extraWidthsBuf = new double[count];
+                targetShiftXBuf = new double[count];
+            }
+
+            double stride = CellStride;
+            double sz = IconSize;
+            double range = Math.Max(110.0, stride * 2.35);
+            bool settled = true;
+
+            // Cosine-weighted magnetic bell curve (matches MagneticDock feel!)
+            for (int i = 0; i < count; i++)
+            {
+                double tScale = 1.0;
+                if (pointerInside && !dragActive)
+                {
+                    double d = Math.Abs(pointerX - slots[i].BaseCenterX);
+                    if (d < range)
+                    {
+                        double k = 1.0 - d / range;
+                        tScale = 1.0 + (MaxScale - 1.0) * (0.5 + 0.5 * Math.Cos(Math.PI * (1.0 - k))) * k;
+                    }
+                }
+                if (dragIdx == i && !dragActive) tScale *= 0.94;
+                targetScalesBuf[i] = tScale;
+                extraWidthsBuf[i] = (tScale - 1.0) * sz * 0.22;
+                targetShiftXBuf[i] = 0;
+            }
+
+            // Gentle symmetric X spread (won't yank icons out from under the cursor!)
+            if (pointerInside && !dragActive)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    double shift = 0;
+                    for (int j = 0; j < count; j++)
+                    {
+                        if (j < i) shift += extraWidthsBuf[j] * 0.32;
+                        else if (j > i) shift -= extraWidthsBuf[j] * 0.32;
+                    }
+                    targetShiftXBuf[i] = shift;
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                var sl = slots[i];
+                double tScale = targetScalesBuf[i];
+                double tLift = -(tScale - 1.0) * sz * 0.44;
+                double tX = targetShiftXBuf[i];
+                double prevScale = sl.CurScale;
+                double prevLift = sl.CurLift;
+                double prevX = sl.CurShiftX;
+
+                if (Math.Abs(tScale - sl.CurScale) > 0.002 || Math.Abs(tX - sl.CurShiftX) > 0.15)
+                {
+                    settled = false;
+                    sl.CurScale += (tScale - sl.CurScale) * ease;
+                    sl.CurLift += (tLift - sl.CurLift) * ease;
+                    sl.CurShiftX += (tX - sl.CurShiftX) * ease;
+                }
+                else
+                {
+                    sl.CurScale = tScale;
+                    sl.CurLift = tLift;
+                    sl.CurShiftX = tX;
+                }
+
+                // Dirty-check DP writes: never trigger WPF render invalidation for motionless neighbor icons!
+                if (Math.Abs(sl.CurScale - prevScale) > 0.0004)
+                {
+                    sl.Scale.ScaleX = sl.CurScale;
+                    sl.Scale.ScaleY = sl.CurScale;
+                    int z = (int)(sl.CurScale * 100.0);
+                    if (z != sl.LastZ) { sl.LastZ = z; Panel.SetZIndex(sl.HitHost, z); }
+                }
+                if (Math.Abs(sl.CurShiftX - prevX) > 0.05) sl.Translate.X = sl.CurShiftX;
+                if (Math.Abs(sl.CurLift - prevLift) > 0.05) sl.Translate.Y = sl.CurLift;
+            }
+
+            // UNSUBSCRIBE when settled (even while mouse hovers motionless!) -> 0.00% IDLE CPU!
+            if (settled) { lastFrameTicks = 0; StopAnim(); }
+        }
+
+        static List<DockItem> TryReadLegacyDockItems()
+        {
+            try
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string path = System.IO.Path.Combine(System.IO.Path.Combine(appData, "GadgetHub"), "settings.json");
+                if (!File.Exists(path)) return null;
+                string txt = File.ReadAllText(path, System.Text.Encoding.UTF8);
+                int dockPos = txt.IndexOf("\"dock\"", StringComparison.OrdinalIgnoreCase);
+                if (dockPos < 0) return null;
+                int itemsPos = txt.IndexOf("\"items\"", dockPos, StringComparison.OrdinalIgnoreCase);
+                if (itemsPos < 0) return null;
+                int colon = txt.IndexOf(':', itemsPos + 7);
+                if (colon < 0) return null;
+                int q1 = txt.IndexOf('"', colon + 1);
+                if (q1 < 0) return null;
+                // Read JSON string value for "items" (which itself holds escaped JSON array)
+                var sb = new System.Text.StringBuilder();
+                bool esc = false;
+                for (int i = q1 + 1; i < txt.Length; i++)
+                {
+                    char c = txt[i];
+                    if (esc)
+                    {
+                        if (c == 'n') sb.Append('\n');
+                        else if (c == 'r') sb.Append('\r');
+                        else if (c == 't') sb.Append('\t');
+                        else if (c == 'u' && i + 4 < txt.Length)
+                        {
+                            int code;
+                            if (int.TryParse(txt.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                            { sb.Append((char)code); i += 4; }
+                        }
+                        else sb.Append(c);
+                        esc = false;
+                    }
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') break;
+                    else sb.Append(c);
+                }
+                string arrJson = sb.ToString();
+                if (String.IsNullOrEmpty(arrJson)) return null;
+                var parsed = ParseItemsJson(arrJson);
+                return parsed != null && parsed.Count > 0 ? parsed : null;
+            }
+            catch { return null; }
+        }
+
+        void ApplyBarSkin()
+        {
+            if (barPill == null) return;
+            byte a = (byte)PanelOp;
+            if (trashMode)
+            {
+                barPill.Background = Theme.Brush(Color.FromArgb(Math.Max(a, (byte)190), 210, 46, 46));
+                barPill.BorderBrush = Theme.Brush(Color.FromArgb(200, 252, 165, 165));
+                return;
+            }
+            if (ThKey == "solid")
+            {
+                barPill.Background = GadgetAssets.Grad(Color.FromArgb(a, 24, 28, 38), Color.FromArgb(a, 14, 17, 26), 180);
+                barPill.BorderBrush = Theme.Brush(Color.FromArgb(62, 255, 255, 255));
+            }
+            else if (ThKey == "dark")
+            {
+                // Exact MagneticDock.gadget dark smoked glass capsule
+                byte aTop = (byte)Math.Min(230, Math.Round(a * 0.92));
+                byte aBot = (byte)Math.Min(215, Math.Round(a * 0.78));
+                barPill.Background = GadgetAssets.Grad(Color.FromArgb(aTop, 22, 26, 38), Color.FromArgb(aBot, 12, 15, 24), 180);
+                barPill.BorderBrush = Theme.Brush(Color.FromArgb(52, 255, 255, 255));
+            }
+            else if (ThKey == "light")
+            {
+                barPill.Background = GadgetAssets.Grad(Color.FromArgb(a, 255, 255, 255), Color.FromArgb((byte)Math.Max(40, a - 20), 240, 244, 250), 180);
+                barPill.BorderBrush = Theme.Brush(Color.FromArgb(46, 15, 23, 42));
+            }
+            else
+            {
+                // Exact MagneticDock.gadget floating translucent macOS glass capsule (NOT solid milky gray!)
+                byte a1 = (byte)Math.Max(26, Math.Min(135, Math.Round(a * 0.56)));
+                byte a2 = (byte)Math.Max(18, Math.Min(96, Math.Round(a * 0.34)));
+                byte a3 = (byte)Math.Max(14, Math.Min(72, Math.Round(a * 0.24)));
+                var gb = new LinearGradientBrush { StartPoint = new Point(0.5, 0), EndPoint = new Point(0.5, 1) };
+                gb.GradientStops.Add(new GradientStop(Color.FromArgb(a1, 255, 255, 255), 0.0));
+                gb.GradientStops.Add(new GradientStop(Color.FromArgb(a2, 232, 238, 246), 0.55));
+                gb.GradientStops.Add(new GradientStop(Color.FromArgb(a3, 255, 255, 255), 1.0));
+                gb.Freeze();
+                barPill.Background = gb;
+                barPill.BorderBrush = Theme.Brush(Color.FromArgb((byte)Math.Min(165, a1 + 58), 255, 255, 255));
+            }
+        }
+
+        void RebuildIcons()
+        {
+            if (iconLayer == null) return;
+            iconLayer.Children.Clear();
+            slots.Clear();
+
+            var vis = VisibleItems();
+            double sz = IconSize;
+            double stride = CellStride;
+            double padX = BarPadX;
+            double barW = vis.Count * stride + padX * 2;
+            double liftHead = Math.Round(sz * 0.56);
+
+            barPill.Width = barW;
+            barPill.Height = BarHeight;
+            barPill.CornerRadius = new CornerRadius(Math.Min(22, Math.Max(12, BarHeight * 0.28)));
+            iconLayer.Width = barW;
+            iconLayer.Height = BarHeight + liftHead;
+
+            for (int i = 0; i < vis.Count; i++)
+            {
+                DockItem item = vis[i];
+                double left = padX + i * stride + (stride - sz) * 0.5;
+                double top = liftHead + (BarHeight - sz) * 0.5;
 
                 var sc = new ScaleTransform(1, 1);
                 var tr = new TranslateTransform(0, 0);
                 var tg = new TransformGroup();
                 tg.Children.Add(sc);
                 tg.Children.Add(tr);
-                img.RenderTransform = tg;
 
-                // ZERO box/border/background around icon — just pure crisp floating icon!
-                var wrap = new Border
+                var host = new Border
                 {
+                    Width = sz,
+                    Height = sz,
                     Background = Brushes.Transparent,
-                    Padding = new Thickness(6, 2, 6, 2),
                     Cursor = Cursors.Hand,
-                    Child = img
+                    RenderTransformOrigin = new Point(0.5, 0.88),
+                    RenderTransform = tg
                 };
-                wrap.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+
+                Image img = null;
+                TextBlock emj = null;
+
+                // Try bundled icon PNG synchronously (instant cached hit!), otherwise load ShellIcon asynchronously off UI thread!
+                BitmapSource bundled = null;
+                if (!String.IsNullOrEmpty(item.IconFile))
+                    bundled = GadgetAssets.LoadSized(Folder, "icons/" + item.IconFile, 128);
+
+                img = new Image
                 {
-                    e.Handled = true;
-                    Launch(captured);
+                    Source = bundled,
+                    Width = sz,
+                    Height = sz,
+                    Stretch = Stretch.Uniform,
+                    Visibility = bundled != null ? Visibility.Visible : Visibility.Collapsed
                 };
-                wrap.ContextMenu = BuildIconContextMenu(captured);
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
 
-                row.Children.Add(wrap);
-                slots.Add(new IconSlot { Entry = captured, HitWrap = wrap, Img = img, Scale = sc, Shift = tr });
-            }
-
-            double scale = Position.Scale <= 0 ? 1.0 : Position.Scale;
-            Size ns = ComputeBaseSize();
-            Width = Math.Round(ns.Width * scale);
-            Height = Math.Round(ns.Height * scale);
-        }
-
-        ContextMenu BuildIconContextMenu(DockEntry entry)
-        {
-            var cm = new ContextMenu { FlowDirection = FlowDirection.RightToLeft, FontFamily = Theme.Font };
-            var open = new MenuItem { Header = "اجرا (" + entry.Label + ")" };
-            open.Click += delegate { Launch(entry); };
-            cm.Items.Add(open);
-
-            if (!String.IsNullOrEmpty(entry.Path) && (File.Exists(entry.Path) || Directory.Exists(entry.Path)))
-            {
-                var rev = new MenuItem { Header = "نمایش در Explorer" };
-                rev.Click += delegate { try { Process.Start("explorer.exe", "/select,\"" + entry.Path + "\""); } catch { } };
-                cm.Items.Add(rev);
-            }
-
-            var del = new MenuItem { Header = "حذف از داک" };
-            del.Click += delegate { entries.Remove(entry); SaveEntries(); Render(); };
-            cm.Items.Add(del);
-            return cm;
-        }
-
-        void UpdateTargets()
-        {
-            IconSlot nearest = null;
-            double bestDist = double.MaxValue;
-            double slotW = IconSize + 12;
-
-            for (int i = 0; i < slots.Count; i++)
-            {
-                var sl = slots[i];
-                if (!mouseInside)
+                emj = new TextBlock
                 {
-                    sl.TargetScale = 1.0;
-                    continue;
+                    Text = !String.IsNullOrEmpty(item.Emoji) ? item.Emoji : GuessGlyph(item.Target, item.Label),
+                    FontFamily = new FontFamily("Segoe UI Emoji, Segoe UI"),
+                    FontSize = sz * 0.62,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = Brushes.White,
+                    Visibility = bundled == null ? Visibility.Visible : Visibility.Collapsed
+                };
+
+                var cell = new Grid();
+                cell.Children.Add(img);
+                cell.Children.Add(emj);
+                host.Child = cell;
+
+                if (bundled == null && !String.IsNullOrEmpty(item.Target))
+                {
+                    // Extract real Windows icon immediately so icons never flash faded monochrome emoji!
+                    ImageSource extracted = null;
+                    try { extracted = ShellIcons.Extract(item.Target); } catch { }
+                    if (extracted != null)
+                    {
+                        img.Source = extracted;
+                        img.Visibility = Visibility.Visible;
+                        emj.Visibility = Visibility.Collapsed;
+                    }
                 }
-                double cx = i * slotW + slotW / 2.0;
-                double dist = Math.Abs(mouseX - cx);
-                // Smooth Gaussian magnetic fisheye magnification
-                double sigma = slotW * 1.45;
-                double g = Math.Exp(-(dist * dist) / (2 * sigma * sigma));
-                sl.TargetScale = 1.0 + 0.48 * g;
-                if (dist < bestDist) { bestDist = dist; nearest = sl; }
-            }
 
-            if (mouseInside && nearest != null && bestDist < slotW * 0.75)
-            {
-                tipTxt.Text = nearest.Entry.Label;
-                tipPill.Visibility = Visibility.Visible;
-                Point pt = nearest.HitWrap.TranslatePoint(new Point(nearest.HitWrap.ActualWidth / 2.0, 0), rootGrid);
-                tipPill.Measure(new Size(300, 40));
-                double left = Math.Max(4, Math.Min(rootGrid.ActualWidth - tipPill.DesiredSize.Width - 4, pt.X - tipPill.DesiredSize.Width / 2.0));
-                tipPill.Margin = new Thickness(left, 2, 0, 0);
+                var slot = new SlotVisual
+                {
+                    Index = i,
+                    Item = item,
+                    HitHost = host,
+                    Scale = sc,
+                    Translate = tr,
+                    IconImg = img,
+                    EmojiTxt = emj,
+                    LastZ = 100,
+                    BaseCenterX = left + sz * 0.5
+                };
+
+                host.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true; // Prevent window DragMove when clicking/dragging an icon!
+                    dragIdx = slot.Index;
+                    dragActive = false;
+                    dragStartPt = e.GetPosition(iconLayer);
+                    StartAnim();
+                };
+
+                host.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (dragActive) { OnDockMouseUp(s, e); return; }
+                    dragIdx = -1;
+                    StartAnim();
+                    e.Handled = true;
+                    LaunchTarget(slot.Item.Target);
+                };
+
+                var ctx = new ContextMenu { FlowDirection = FlowDirection.RightToLeft, FontFamily = Theme.Font };
+                var miOpen = new MenuItem { Header = "باز کردن «" + item.Label + "»" };
+                miOpen.Click += delegate { LaunchTarget(item.Target); };
+                ctx.Items.Add(miOpen);
+                if (!String.IsNullOrEmpty(item.Target) && (File.Exists(item.Target) || Directory.Exists(item.Target)))
+                {
+                    var miLoc = new MenuItem { Header = "نمایش در پوشه" };
+                    miLoc.Click += delegate { try { Process.Start("explorer.exe", "/select,\"" + item.Target + "\""); } catch { } };
+                    ctx.Items.Add(miLoc);
+                }
+                ctx.Items.Add(new Separator());
+                var miCfg = new MenuItem { Header = "تنظیمات داک…" };
+                miCfg.Click += delegate { OpenSettings(); };
+                ctx.Items.Add(miCfg);
+                var miDel = new MenuItem { Header = "حذف این میانبر" };
+                miDel.Click += delegate
+                {
+                    var all = EnsureItems();
+                    int pos = all.IndexOf(item);
+                    if (pos >= 0) { all.RemoveAt(pos); SaveItems(); RebuildIcons(); ApplyScale(); }
+                };
+                ctx.Items.Add(miDel);
+                host.ContextMenu = ctx;
+
+                Canvas.SetLeft(host, left);
+                Canvas.SetTop(host, top);
+                iconLayer.Children.Add(host);
+
+                slots.Add(slot);
             }
-            else tipPill.Visibility = Visibility.Collapsed;
         }
 
-        void StepMagnification()
+        static string GuessGlyph(string target, string label)
         {
-            foreach (var sl in slots)
-            {
-                double diff = sl.TargetScale - sl.CurrentScale;
-                if (Math.Abs(diff) < 0.002) continue;
-                sl.CurrentScale += diff * 0.28;
-                sl.Scale.ScaleX = sl.CurrentScale;
-                sl.Scale.ScaleY = sl.CurrentScale;
-                sl.Shift.Y = -(sl.CurrentScale - 1.0) * 14.0;
-            }
+            string s = ((target ?? "") + " " + (label ?? "")).ToLowerInvariant();
+            if (s.Contains("explorer") || s.Contains("pc")) return "📁";
+            if (s.Contains("edge") || s.Contains("chrome") || s.Contains("brave") || s.Contains("firefox")) return "🌐";
+            if (s.Contains("settings")) return "⚙";
+            if (s.Contains("wt") || s.Contains("cmd") || s.Contains("powershell")) return "💻";
+            if (s.Contains("calc")) return "🧮";
+            if (s.Contains("notepad") || s.Contains("obsidian")) return "📝";
+            if (s.Contains("vpn")) return "🛡";
+            return "🚀";
         }
 
-        void Launch(DockEntry entry)
+        static void LaunchTarget(string target)
         {
+            if (String.IsNullOrWhiteSpace(target)) return;
             try
             {
-                Process.Start(new ProcessStartInfo(entry.Path, entry.Arguments ?? "") { UseShellExecute = true });
+                if (target.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", target) { UseShellExecute = true });
+                }
+                else
+                {
+                    Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+                }
             }
             catch { }
         }
 
-        void OnDropFiles(object sender, DragEventArgs e)
+        static void LoadStartAppsAsync(Action<List<KeyValuePair<string, string>>> onReady, Dispatcher disp)
         {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
-            string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (paths == null) return;
-            foreach (string path in paths) AddPath(path);
-            SaveEntries();
-            Render();
-        }
-
-        void AddViaDialog()
-        {
-            var dlg = new OpenFileDialog { Title = "انتخاب برنامه یا میانبر برای داک", Filter = "همه فایل‌ها (*.*)|*.*", DereferenceLinks = false };
-            if (dlg.ShowDialog(this) != true) return;
-            AddPath(dlg.FileName);
-            SaveEntries();
-            Render();
-        }
-
-        void AddPath(string path)
-        {
-            if (String.IsNullOrWhiteSpace(path)) return;
-            var list = EnsureEntries();
-            if (list.Any(d => String.Equals(d.Path, path, StringComparison.OrdinalIgnoreCase))) return;
-            string name = System.IO.Path.GetFileNameWithoutExtension(path);
-            if (String.IsNullOrEmpty(name)) name = path;
-            list.Add(new DockEntry { Label = name, Path = path, Arguments = "" });
+            if (cachedStartApps != null) { onReady(cachedStartApps); return; }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var found = new List<KeyValuePair<string, string>>();
+                try
+                {
+                    var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -Command \"Get-StartApps | Sort-Object Name | ForEach-Object { $_.Name + '|' + $_.AppID }\"")
+                    {
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        StandardOutputEncoding = Encoding.UTF8
+                    };
+                    using (var p = Process.Start(psi))
+                    {
+                        string output = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(5000);
+                        foreach (string line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            int sep = line.IndexOf('|');
+                            if (sep > 0 && sep + 1 < line.Length)
+                                found.Add(new KeyValuePair<string, string>(line.Substring(0, sep).Trim(), "shell:AppsFolder\\" + line.Substring(sep + 1).Trim()));
+                        }
+                    }
+                }
+                catch { }
+                cachedStartApps = found;
+                try { disp.BeginInvoke(DispatcherPriority.Background, (Action)delegate { onReady(found); }); } catch { }
+            });
         }
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sT = GadgetAssets.SettingsSection("پوسته نوار داک");
-            var wpT = new WrapPanel();
-            Action rT = null;
-            rT = delegate
+            GadgetAssets.ShowSettings(Id, delegate
             {
-                wpT.Children.Clear();
-                wpT.Children.Add(GadgetAssets.SettingsPill("شیشه‌ای (Glass)", ThemeKey == "glass", delegate { Opts["theme"] = "glass"; ScheduleSave(); ApplySkin(); rT(); }));
-                wpT.Children.Add(GadgetAssets.SettingsPill("تیره (Dark)", ThemeKey == "dark", delegate { Opts["theme"] = "dark"; ScheduleSave(); ApplySkin(); rT(); }));
-                wpT.Children.Add(GadgetAssets.SettingsPill("یکدست (Solid)", ThemeKey == "solid", delegate { Opts["theme"] = "solid"; ScheduleSave(); ApplySkin(); rT(); }));
-            };
-            rT();
-            sT.Children.Add(wpT);
-            root.Children.Add(sT);
+                var root = new StackPanel();
 
-            var sSz = GadgetAssets.SettingsSection("اندازه آیکون‌ها");
-            var slSz = new Slider { Minimum = 32, Maximum = 64, IsSnapToTickEnabled = true, TickFrequency = 4, Value = IconSize, FlowDirection = FlowDirection.LeftToRight };
-            slSz.ValueChanged += delegate { Opts["size"] = ((int)slSz.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); Render(); };
-            sSz.Children.Add(slSz);
-            root.Children.Add(sSz);
+                // 1. ظاهر (شیشه‌ای / تیره / توپر)
+                var sTh = GadgetAssets.SettingsSection("ظاهر نوار داک");
+                var wpTh = new WrapPanel();
+                string[] thK = { "glass", "dark", "solid" };
+                string[] thN = { "شیشه‌ای", "تیره", "توپر" };
+                Action rTh = null;
+                rTh = delegate
+                {
+                    wpTh.Children.Clear();
+                    for (int i = 0; i < thK.Length; i++)
+                    {
+                        string k = thK[i];
+                        wpTh.Children.Add(GadgetAssets.SettingsPill(thN[i], ThKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplyBarSkin(); rTh(); }));
+                    }
+                };
+                rTh();
+                sTh.Children.Add(wpTh);
+                root.Children.Add(sTh);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت پس‌زمینه");
-            var slOp = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 220, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            slOp.ValueChanged += delegate { Opts["opacity"] = ((int)slOp.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(slOp);
-            root.Children.Add(sOp);
+                // 2. شفافیت پنل (فقط روی پس‌زمینه، آیکون‌ها شارپ!)
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت پنل (آیکون‌ها همیشه شفاف و شارپ می‌مانند)", 40, 255, PanelOp, 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { string s = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); Opts["op"] = s; Opts["opacity"] = s; ScheduleSave(); ApplyBarSkin(); }));
 
-            var sAct = GadgetAssets.SettingsSection("مدیریت میانبرها");
-            var wpA = new WrapPanel();
-            wpA.Children.Add(GadgetAssets.SettingsPill("➕ افزودن برنامه…", false, delegate { AddViaDialog(); }));
-            wpA.Children.Add(GadgetAssets.SettingsPill("🔄 همگام‌سازی دسکتاپ", false, delegate
-            {
-                entries.Clear();
-                var found = ShellIcons.DiscoverDesktopShortcuts(12);
-                entries.AddRange(found.Count > 0 ? found : ShellIcons.DefaultSystemEntries());
-                SaveEntries();
-                Render();
-            }));
-            sAct.Children.Add(wpA);
-            root.Children.Add(sAct);
+                // 3. اندازه آیکون (32..104)
+                root.Children.Add(GadgetAssets.SettingsSlider("اندازهٔ آیکون‌ها", 32, 104, IconSize, 2,
+                    v => Persian.Digits((int)Math.Round(v)) + " px",
+                    v => { Opts["size"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); RebuildIcons(); ApplyScale(); }));
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات Magnetic Dock", 330, 360, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                // 4. تعداد آیتم‌ها (3..12)
+                root.Children.Add(GadgetAssets.SettingsSlider("تعداد آیتم‌های نمایشی", 3, 12, SlotCount, 1,
+                    v => Persian.Digits((int)Math.Round(v)) + " آیتم",
+                    v => { Opts["n"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); RebuildIcons(); ApplyScale(); }));
+
+                // 5. برچسب روی آیکون
+                root.Children.Add(GadgetAssets.SettingsToggle("نمایش نام برنامه هنگام حرکت ماوس روی آیکون", ShowLabels,
+                    on => { Opts["labels"] = on ? "1" : "0"; if (!on) HideTip(); ScheduleSave(); }));
+
+                // 6. افزودن از برنامه‌های منوی استارت (Get-StartApps غیرهمگام)
+                var sStart = GadgetAssets.SettingsSection("افزودن از برنامه‌های نصب‌شده (منوی استارت)");
+                var startRow = new DockPanel();
+                var startCombo = new ComboBox
+                {
+                    Height = 28,
+                    FontFamily = Theme.Font,
+                    FontSize = 11.5,
+                    Margin = new Thickness(6, 0, 0, 0)
+                };
+                startCombo.Items.Add("در حال بارگذاری برنامه‌ها…");
+                startCombo.SelectedIndex = 0;
+
+                StackPanel editorHost = null;
+                Action rebuildEditor = null;
+
+                var addStartBtn = GadgetAssets.SettingsPill("افزودن", true, delegate
+                {
+                    if (cachedStartApps == null || startCombo.SelectedIndex < 0 || startCombo.SelectedIndex >= cachedStartApps.Count) return;
+                    var kv = cachedStartApps[startCombo.SelectedIndex];
+                    var all = EnsureItems();
+                    if (all.Count >= 12) return;
+                    all.Add(new DockItem { Label = kv.Key, Target = kv.Value });
+                    SaveItems();
+                    RebuildIcons();
+                    ApplyScale();
+                    if (rebuildEditor != null) rebuildEditor();
+                });
+                DockPanel.SetDock(addStartBtn, Dock.Left);
+                startRow.Children.Add(addStartBtn);
+                startRow.Children.Add(startCombo);
+                sStart.Children.Add(startRow);
+                root.Children.Add(sStart);
+
+                LoadStartAppsAsync(apps =>
+                {
+                    startCombo.Items.Clear();
+                    foreach (var kv in apps) startCombo.Items.Add(kv.Key);
+                    if (startCombo.Items.Count > 0) startCombo.SelectedIndex = 0;
+                    else startCombo.Items.Add("برنامه‌ای یافت نشد");
+                }, Dispatcher);
+
+                // 7. فهرست شورتکات‌ها با ویرایش کامل (نام، مسیر، انتخاب فایل، ایموجی، بالا/پایین، حذف)
+                var sList = GadgetAssets.SettingsSection("ویرایش میانبرها (همچنین می‌توانید فایل را مستقیم روی داک بکشید)");
+                editorHost = new StackPanel();
+                rebuildEditor = delegate
+                {
+                    editorHost.Children.Clear();
+                    var all = EnsureItems();
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        int idx = i;
+                        var it = all[i];
+                        var card = new Border
+                        {
+                            Background = GadgetAssets.HexBrush("#192030"),
+                            BorderBrush = GadgetAssets.HexBrush("#2a344a"),
+                            BorderThickness = new Thickness(1),
+                            CornerRadius = new CornerRadius(8),
+                            Padding = new Thickness(8, 6, 8, 6),
+                            Margin = new Thickness(0, 0, 0, 6)
+                        };
+                        var col = new StackPanel();
+
+                        // Row 1: index + label + emoji + up/down/del
+                        var r1 = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                        var btns = new StackPanel { Orientation = Orientation.Horizontal };
+                        if (idx > 0)
+                            btns.Children.Add(GadgetAssets.SettingsPill("▲", false, delegate { var m = all[idx]; all.RemoveAt(idx); all.Insert(idx - 1, m); SaveItems(); RebuildIcons(); rebuildEditor(); }));
+                        if (idx < all.Count - 1)
+                            btns.Children.Add(GadgetAssets.SettingsPill("▼", false, delegate { var m = all[idx]; all.RemoveAt(idx); all.Insert(idx + 1, m); SaveItems(); RebuildIcons(); rebuildEditor(); }));
+                        btns.Children.Add(GadgetAssets.SettingsPill("×", false, delegate { all.RemoveAt(idx); SaveItems(); RebuildIcons(); ApplyScale(); rebuildEditor(); }));
+                        DockPanel.SetDock(btns, Dock.Left);
+                        r1.Children.Add(btns);
+
+                        var idxTxt = new TextBlock
+                        {
+                            Text = Persian.Digits(idx + 1) + ".",
+                            FontSize = 11.5, FontWeight = FontWeights.Bold,
+                            Foreground = GadgetAssets.HexBrush("#60a5fa"),
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(0, 0, 6, 0)
+                        };
+                        DockPanel.SetDock(idxTxt, Dock.Right);
+                        r1.Children.Add(idxTxt);
+
+                        var tbEmoji = GadgetAssets.SettingsTextBox(it.Emoji, 36, true, val => { it.Emoji = val; SaveItems(); RebuildIcons(); });
+                        tbEmoji.ToolTip = "ایموجی (اختیاری)";
+                        tbEmoji.Margin = new Thickness(4, 0, 0, 0);
+                        DockPanel.SetDock(tbEmoji, Dock.Left);
+                        r1.Children.Add(tbEmoji);
+
+                        var tbLabel = GadgetAssets.SettingsTextBox(it.Label, 0, false, val => { it.Label = val; SaveItems(); });
+                        tbLabel.ToolTip = "نام نمایشی";
+                        r1.Children.Add(tbLabel);
+                        col.Children.Add(r1);
+
+                        // Row 2: target path + browse button
+                        var r2 = new DockPanel();
+                        var browse = GadgetAssets.SettingsPill("انتخاب فایل…", false, delegate
+                        {
+                            var dlg = new OpenFileDialog { Title = "انتخاب برنامه یا میانبر", Filter = "برنامه‌ها و میانبرها|*.exe;*.lnk;*.bat;*.cmd|همه فایل‌ها|*.*", DereferenceLinks = false };
+                            if (dlg.ShowDialog() == true)
+                            {
+                                it.Target = dlg.FileName;
+                                it.IconFile = "";
+                                if (String.IsNullOrWhiteSpace(it.Label)) it.Label = IOPath.GetFileNameWithoutExtension(dlg.FileName);
+                                SaveItems();
+                                RebuildIcons();
+                                rebuildEditor();
+                            }
+                        });
+                        DockPanel.SetDock(browse, Dock.Left);
+                        r2.Children.Add(browse);
+
+                        var tbTarget = GadgetAssets.SettingsTextBox(it.Target, 0, true, val => { it.Target = val; it.IconFile = ""; SaveItems(); });
+                        tbTarget.ToolTip = "مسیر فایل، پوشه یا آدرس برنامه";
+                        tbTarget.Margin = new Thickness(6, 0, 0, 0);
+                        r2.Children.Add(tbTarget);
+                        col.Children.Add(r2);
+
+                        card.Child = col;
+                        editorHost.Children.Add(card);
+                    }
+                };
+                rebuildEditor();
+                sList.Children.Add(editorHost);
+
+                var actRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+                actRow.Children.Add(GadgetAssets.SettingsPill("+ افزودن فایل جدید…", true, delegate
+                {
+                    var all = EnsureItems();
+                    if (all.Count >= 12) return;
+                    var dlg = new OpenFileDialog { Title = "انتخاب برنامه یا میانبر", Filter = "برنامه‌ها و میانبرها|*.exe;*.lnk;*.bat;*.cmd|همه فایل‌ها|*.*", DereferenceLinks = false };
+                    if (dlg.ShowDialog() == true)
+                    {
+                        all.Add(new DockItem { Label = IOPath.GetFileNameWithoutExtension(dlg.FileName), Target = dlg.FileName });
+                        SaveItems();
+                        RebuildIcons();
+                        ApplyScale();
+                        rebuildEditor();
+                    }
+                }));
+                actRow.Children.Add(GadgetAssets.SettingsPill("+ ردیف دستی", false, delegate
+                {
+                    var all = EnsureItems();
+                    if (all.Count >= 12) return;
+                    all.Add(new DockItem { Label = "میانبر جدید", Target = "", Emoji = "🚀" });
+                    SaveItems();
+                    RebuildIcons();
+                    ApplyScale();
+                    rebuildEditor();
+                }));
+                actRow.Children.Add(GadgetAssets.SettingsPill("بازنشانی پیش‌فرض", false, delegate
+                {
+                    items = new List<DockItem>();
+                    foreach (var d in DefaultItems)
+                        items.Add(new DockItem { Label = d.Label, Target = d.Target, Emoji = d.Emoji });
+                    SaveItems();
+                    RebuildIcons();
+                    ApplyScale();
+                    rebuildEditor();
+                }));
+                sList.Children.Add(actRow);
+                root.Children.Add(sList);
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات Magnetic Dock", 460, 620, root);
+            });
         }
     }
 }

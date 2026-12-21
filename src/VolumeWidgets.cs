@@ -88,7 +88,16 @@ namespace NiHubNative
         Canvas rootCanvas;
         Border barHit;
         bool dragging;
-        Window settingsWin;
+        DispatcherTimer pollTimer;
+        readonly int[] bgGate = new int[1];
+
+        sealed class AudioSnap
+        {
+            public int Pct;
+            public bool Muted, HasMic, MicMuted;
+            public string ShortName, SubName;
+        }
+        string lastAppliedSig;
 
         public override string Id { get { return detailed ? "sounddeck" : "audiooutput"; } }
         public override string Title { get { return detailed ? "SoundDeck" : "AudioOutput"; } }
@@ -100,11 +109,15 @@ namespace NiHubNative
 
         string Folder { get { return detailed ? "SoundDeck.gadget" : "AudioOutput.gadget"; } }
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
-        string ThemeKey { get { return GadgetAssets.Opt(Opts, "theme", detailed ? "dark" : "dark"); } }
+        string ThemeKey { get { return GadgetAssets.Opt(Opts, "theme", "dark"); } }
         string AccentKey { get { return GadgetAssets.Opt(Opts, "accent", "cyan"); } }
+        string BorderKey { get { return GadgetAssets.Opt(Opts, "border", "default"); } }
+        string SizeKey { get { return GadgetAssets.Opt(Opts, "size", "medium"); } }
         int RadiusVal { get { return GadgetAssets.OptInt(Opts, "radius", 12, 0, 22); } }
         int StepVal { get { return GadgetAssets.OptInt(Opts, "step", 5, 1, 20); } }
+        int PollSec { get { return GadgetAssets.OptInt(Opts, "poll", 2, 1, 10); } }
         bool ShowMic { get { return GadgetAssets.Opt(Opts, "showMic", "1") != "0"; } }
+        bool RestoreVol { get { return GadgetAssets.Opt(Opts, "restore", "0") == "1"; } }
 
         public VolumeWidget(NativeStore store, bool detailed) : base(store)
         {
@@ -142,8 +155,8 @@ namespace NiHubNative
             else BuildAudioOutputLayout();
 
             ApplySkin();
-            Refresh();
-            WhileVisible(TimeSpan.FromMilliseconds(900), Refresh);
+            RefreshNow();
+            pollTimer = WhileVisible(TimeSpan.FromSeconds(PollSec), RefreshAsync);
             return rootCanvas;
         }
 
@@ -309,11 +322,9 @@ namespace NiHubNative
                 fallbackBg.CornerRadius = new CornerRadius(RadiusVal);
                 fallbackBg.Background = bg != null ? Brushes.Transparent : GadgetAssets.HexBrush(isLight ? "#f1f5f9" : "#151923", 230);
                 if (th == "grain")
-                {
-                    bgImg.Clip = new RectangleGeometry(new Rect(0, 0, BaseSize.Width, BaseSize.Height), RadiusVal, RadiusVal);
                     fallbackBg.Background = GadgetAssets.HexBrush("#14171e", 235);
-                }
-                else bgImg.Clip = null;
+                GadgetAssets.SetRoundClip(rootCanvas, RadiusVal);
+                GadgetAssets.SetRoundClip(bgImg, RadiusVal);
 
                 spkImg.Source = GadgetAssets.Load(Folder, "images/ic_speaker.png");
                 chevImg.Source = GadgetAssets.Load(Folder, "images/a_chevron_" + acc + ".png");
@@ -333,9 +344,8 @@ namespace NiHubNative
                 bgImg.Source = bg;
                 fallbackBg.CornerRadius = new CornerRadius(RadiusVal);
                 fallbackBg.Background = bg != null ? Brushes.Transparent : GadgetAssets.HexBrush(isLight ? "#f1f5f9" : "#151923", 230);
-                if (aoTh == "grain")
-                    bgImg.Clip = new RectangleGeometry(new Rect(0, 0, BaseSize.Width, BaseSize.Height), RadiusVal, RadiusVal);
-                else bgImg.Clip = null;
+                GadgetAssets.SetRoundClip(rootCanvas, RadiusVal);
+                GadgetAssets.SetRoundClip(bgImg, RadiusVal);
 
                 string iconTh = isLight ? "light" : "dark";
                 spkImg.Source = GadgetAssets.Load(Folder, "images/spk_" + iconTh + ".png") ?? GadgetAssets.Load(Folder, "images/spk_dark.png");
@@ -343,21 +353,74 @@ namespace NiHubNative
                 fillClip.Background = GadgetAssets.HexBrush(SdAccentHex[ai]);
             }
 
+            if (!detailed && BorderKey != "default")
+            {
+                int bi = Array.IndexOf(SdAccents, BorderKey);
+                if (bi >= 0)
+                {
+                    fallbackBg.BorderBrush = GadgetAssets.HexBrush(SdAccentHex[bi]);
+                    fallbackBg.BorderThickness = new Thickness(1.5);
+                }
+            }
+            else
+            {
+                fallbackBg.BorderBrush = Brushes.Transparent;
+                fallbackBg.BorderThickness = new Thickness(0);
+            }
+
             devNameTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#f1f5f9");
             devSubTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#475569" : "#94a3b8");
             volTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#f1f5f9");
             rootCanvas.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+            lastAppliedSig = null;
         }
 
-        void Refresh()
+        AudioSnap ReadSnap()
         {
-            int pct = Audio.GetPercent();
-            bool muted = Audio.Muted;
+            var c = CoreAudio.GetOutputSnapshot(detailed && ShowMic);
+            string full = c.DeviceName ?? "";
+            int p = full.IndexOf(" (", StringComparison.Ordinal);
+            string sh = String.IsNullOrEmpty(full) ? "خروجی صدا" : (p > 0 ? full.Substring(0, p).Trim() : full.Trim());
+            string sub = "";
+            if (p > 0)
+            {
+                int q = full.LastIndexOf(')');
+                sub = q > p ? full.Substring(p + 2, q - p - 2).Trim() : full.Substring(p + 2).Trim();
+            }
+            return new AudioSnap
+            {
+                Pct = c.Available ? c.Volume : Audio.GetPercent(),
+                Muted = c.Available ? c.Muted : Audio.Muted,
+                ShortName = sh,
+                SubName = sub,
+                HasMic = c.HasMic,
+                MicMuted = c.MicMuted
+            };
+        }
+
+        void RefreshAsync()
+        {
+            if (dragging) return;
+            GadgetAssets.RunBgGate(bgGate, ReadSnap, ApplySnap, Dispatcher);
+        }
+
+        void RefreshNow() { ApplySnap(ReadSnap()); }
+        void Refresh() { RefreshNow(); }
+
+        void ApplySnap(AudioSnap snap)
+        {
+            if (snap == null) return;
+            int pct = snap.Pct;
+            bool muted = snap.Muted;
             string acc = AccentKey;
             if (Array.IndexOf(SdAccents, acc) < 0) acc = "cyan";
 
-            devNameTxt.Text = Audio.ShortDeviceName();
-            devSubTxt.Text = Audio.DeviceSubName();
+            string sig = pct + "|" + muted + "|" + snap.ShortName + "|" + snap.SubName + "|" + snap.HasMic + "|" + snap.MicMuted + "|" + acc + "|" + ThemeKey;
+            if (sig == lastAppliedSig) return;
+            lastAppliedSig = sig;
+
+            devNameTxt.Text = snap.ShortName;
+            devSubTxt.Text = snap.SubName;
             volTxt.Text = muted ? "MUTE" : pct.ToString(CultureInfo.InvariantCulture) + "%";
 
             if (detailed)
@@ -374,10 +437,8 @@ namespace NiHubNative
 
                 if (micImg != null && ShowMic)
                 {
-                    bool hasMic = CoreAudio.HasMic();
-                    bool mm = hasMic && CoreAudio.GetMicMute();
-                    micImg.Opacity = hasMic ? 1.0 : 0.35;
-                    micImg.Source = GadgetAssets.Load(Folder, mm ? "images/micmute.png" : "images/a_mic_" + acc + ".png")
+                    micImg.Opacity = snap.HasMic ? 1.0 : 0.35;
+                    micImg.Source = GadgetAssets.Load(Folder, snap.MicMuted ? "images/micmute.png" : "images/a_mic_" + acc + ".png")
                         ?? GadgetAssets.Load(Folder, "images/a_mic_cyan.png");
                 }
             }
@@ -417,163 +478,239 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            string[] thKeys = detailed ? SdThemes : AoThemes;
-            string[] thNames = detailed ? SdThemeNames : AoThemeNames;
-
-            var secTh = GadgetAssets.SettingsSection("پوسته");
-            var wpTh = new WrapPanel();
-            Action rebuildTh = null;
-            rebuildTh = delegate
+            GadgetAssets.ShowSettings(Id, delegate
             {
-                wpTh.Children.Clear();
-                for (int i = 0; i < thKeys.Length; i++)
-                {
-                    string k = thKeys[i];
-                    wpTh.Children.Add(GadgetAssets.SettingsPill(thNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); Refresh(); rebuildTh(); }));
-                }
-            };
-            rebuildTh();
-            secTh.Children.Add(wpTh);
-            root.Children.Add(secTh);
+                var root = new StackPanel();
+                string[] thKeys = detailed ? SdThemes : AoThemes;
+                string[] thNames = detailed ? SdThemeNames : AoThemeNames;
 
-            var secAcc = GadgetAssets.SettingsSection("رنگ لهجه");
-            var wpAcc = new WrapPanel();
-            Action rebuildAcc = null;
-            rebuildAcc = delegate
-            {
-                wpAcc.Children.Clear();
-                for (int i = 0; i < SdAccents.Length; i++)
+                var secTh = GadgetAssets.SettingsSection("پوسته");
+                var wpTh = new WrapPanel();
+                Action rebuildTh = null;
+                rebuildTh = delegate
                 {
-                    string k = SdAccents[i];
-                    bool sel = AccentKey == k;
-                    var b = new Button
+                    wpTh.Children.Clear();
+                    for (int i = 0; i < thKeys.Length; i++)
                     {
-                        Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6),
-                        Background = GadgetAssets.HexBrush(SdAccentHex[i]),
-                        BorderBrush = sel ? Brushes.White : GadgetAssets.HexBrush("#ffffff", 70),
-                        BorderThickness = new Thickness(sel ? 2.5 : 1),
-                        Cursor = Cursors.Hand, ToolTip = k
-                    };
-                    b.Click += delegate { Opts["accent"] = k; ScheduleSave(); ApplySkin(); Refresh(); rebuildAcc(); };
-                    wpAcc.Children.Add(b);
-                }
-            };
-            rebuildAcc();
-            secAcc.Children.Add(wpAcc);
-            root.Children.Add(secAcc);
+                        string k = thKeys[i];
+                        wpTh.Children.Add(GadgetAssets.SettingsPill(thNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); RefreshNow(); rebuildTh(); }));
+                    }
+                };
+                rebuildTh();
+                secTh.Children.Add(wpTh);
+                root.Children.Add(secTh);
 
-            var secRad = GadgetAssets.SettingsSection("گردی گوشه");
-            var wpRad = new WrapPanel();
-            Action rebuildRad = null;
-            rebuildRad = delegate
-            {
-                wpRad.Children.Clear();
-                foreach (int r in Radii)
+                var secAcc = GadgetAssets.SettingsSection(detailed ? "رنگ لهجه" : "رنگ نوار صدا");
+                var wpAcc = new WrapPanel();
+                Action rebuildAcc = null;
+                rebuildAcc = delegate
                 {
-                    int cr = r;
-                    wpRad.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(cr), NearestRadius(RadiusVal) == cr, delegate { Opts["radius"] = cr.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rebuildRad(); }));
+                    wpAcc.Children.Clear();
+                    for (int i = 0; i < SdAccents.Length; i++)
+                    {
+                        string k = SdAccents[i];
+                        wpAcc.Children.Add(GadgetAssets.SettingsSwatch(SdAccentHex[i], AccentKey == k, delegate { Opts["accent"] = k; ScheduleSave(); ApplySkin(); RefreshNow(); rebuildAcc(); }));
+                    }
+                };
+                rebuildAcc();
+                secAcc.Children.Add(wpAcc);
+                root.Children.Add(secAcc);
+
+                if (!detailed)
+                {
+                    var secBd = GadgetAssets.SettingsSection("رنگ کادر دور کارت");
+                    var wpBd = new WrapPanel();
+                    Action rBd = null;
+                    rBd = delegate
+                    {
+                        wpBd.Children.Clear();
+                        wpBd.Children.Add(GadgetAssets.SettingsPill("پیش‌فرض", BorderKey == "default", delegate { Opts["border"] = "default"; ScheduleSave(); ApplySkin(); rBd(); }));
+                        for (int i = 0; i < SdAccents.Length; i++)
+                        {
+                            string k = SdAccents[i];
+                            wpBd.Children.Add(GadgetAssets.SettingsSwatch(SdAccentHex[i], BorderKey == k, delegate { Opts["border"] = k; ScheduleSave(); ApplySkin(); rBd(); }));
+                        }
+                    };
+                    rBd();
+                    secBd.Children.Add(wpBd);
+                    root.Children.Add(secBd);
                 }
-            };
-            rebuildRad();
-            secRad.Children.Add(wpRad);
-            root.Children.Add(secRad);
 
-            if (detailed)
-            {
-                var cbMic = new CheckBox { Content = "نمایش دکمه میکروفون", IsChecked = ShowMic, Foreground = Brushes.White, Margin = new Thickness(0, 4, 0, 10) };
-                cbMic.Click += delegate { Opts["showMic"] = cbMic.IsChecked == true ? "1" : "0"; ScheduleSave(); ApplySkin(); Refresh(); };
-                root.Children.Add(cbMic);
-            }
+                var secSz = GadgetAssets.SettingsSection("اندازه ویجت");
+                var wpSz = new WrapPanel();
+                string[] szK = { "small", "medium", "large" };
+                string[] szN = { "کوچک (۸۰٪)", "متوسط (۱۰۰٪)", "بزرگ (۱۲۵٪)" };
+                int[] szPct = { 80, 100, 125 };
+                Action rSz = null;
+                rSz = delegate
+                {
+                    wpSz.Children.Clear();
+                    for (int i = 0; i < szK.Length; i++)
+                    {
+                        string k = szK[i];
+                        int p = szPct[i];
+                        wpSz.Children.Add(GadgetAssets.SettingsPill(szN[i], SizeKey == k, delegate { Opts["size"] = k; SetScalePercent(p); rSz(); }));
+                    }
+                };
+                rSz();
+                secSz.Children.Add(wpSz);
+                root.Children.Add(secSz);
 
-            var secOp = GadgetAssets.SettingsSection("شفافیت");
-            var opSl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            opSl.ValueChanged += delegate { Opts["opacity"] = ((int)opSl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            secOp.Children.Add(opSl);
-            root.Children.Add(secOp);
+                var secRad = GadgetAssets.SettingsSection("گردی گوشه");
+                var wpRad = new WrapPanel();
+                Action rebuildRad = null;
+                rebuildRad = delegate
+                {
+                    wpRad.Children.Clear();
+                    foreach (int r in Radii)
+                    {
+                        int cr = r;
+                        wpRad.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(cr), NearestRadius(RadiusVal) == cr, delegate { Opts["radius"] = cr.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rebuildRad(); }));
+                    }
+                };
+                rebuildRad();
+                secRad.Children.Add(wpRad);
+                root.Children.Add(secRad);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات " + Title, 320, 380, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var secStep = GadgetAssets.SettingsSection("گام تغییر صدا با چرخ ماوس");
+                var wpStep = new WrapPanel();
+                Action rStep = null;
+                rStep = delegate
+                {
+                    wpStep.Children.Clear();
+                    foreach (int st in new[] { 1, 2, 5, 10 })
+                    {
+                        int cs = st;
+                        wpStep.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(cs) + "٪", StepVal == cs, delegate { Opts["step"] = cs.ToString(CultureInfo.InvariantCulture); ScheduleSave(); rStep(); }));
+                    }
+                };
+                rStep();
+                secStep.Children.Add(wpStep);
+                root.Children.Add(secStep);
+
+                if (detailed)
+                {
+                    root.Children.Add(GadgetAssets.SettingsToggle("نمایش دکمه میکروفون", ShowMic, on => { Opts["showMic"] = on ? "1" : "0"; ScheduleSave(); ApplySkin(); RefreshNow(); }));
+                    root.Children.Add(GadgetAssets.SettingsToggle("بازیابی خودکار ولوم هنگام تغییر دستگاه", RestoreVol, on => { Opts["restore"] = on ? "1" : "0"; ScheduleSave(); }));
+                }
+                else
+                {
+                    root.Children.Add(GadgetAssets.SettingsSlider("فاصله تازه‌سازی خودکار (ثانیه)", 1, 10, PollSec, 1,
+                        v => Persian.Digits((int)Math.Round(v)) + " ثانیه",
+                        v => { int s = (int)Math.Round(v); Opts["poll"] = s.ToString(CultureInfo.InvariantCulture); if (pollTimer != null) pollTimer.Interval = TimeSpan.FromSeconds(s); ScheduleSave(); }));
+                }
+
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { Opts["opacity"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات " + Title, 360, 520, root);
+            });
         }
     }
 
     /// <summary>
-    /// Exact native recreation of WaveVolume.gadget (268x96):
-    /// - Themes: dark, glass (liquid glass sheen + radial accent wash + prismatic border), light, texture (real texture2.png!)
-    /// - Header: real Windows audio device short name, 23x23 animated circular mute button (turns RED #e5484d with diagonal slash when muted!), bold %
-    /// - Canvas: exact WaveVolume Gaussian bell equalizer bars (14..44 bars) with smooth ripple, click/drag + scroll wheel + 12 accents!
+    /// Exact 1:1 native recreation of WaveVolume.gadget (268x96 base, auto-expands with global font scale):
+    /// - Exact header order (#head RTL): % far left | 23x23 circular mute button right of % | device name on right
+    /// - Exact liquid glass layers (frosted 145deg glaze, dual sky+pink aurora orbs, top specular, inner white bevel, prismatic frame)
+    /// - Exact cfg.js 12 RGB accents + exact app.js bar width/gap & full-height Gaussian bell crest + 28px vertical halo!
     /// </summary>
     public sealed class WaveWidget : UtilityWidget
     {
         sealed class AccDef
         {
-            public string Key, Name, A, B;
-            public AccDef(string k, string n, string a, string b) { Key = k; Name = n; A = a; B = b; }
+            public string Key, Name, Hex;
+            public AccDef(string k, string n, string hex) { Key = k; Name = n; Hex = hex; }
         }
 
+        // Exact 12 accents from WaveVolume.gadget/cfg.js
         static readonly AccDef[] Accents = {
-            new AccDef("teal", "سبزآبی", "#14b8a6", "#5eead4"),
-            new AccDef("cyan", "فیروزه‌ای", "#06b6d4", "#67e8f9"),
-            new AccDef("blue", "آبی", "#3b82f6", "#93c5fd"),
-            new AccDef("sky", "آبی آسمانی", "#0ea5e9", "#7dd3fc"),
-            new AccDef("indigo", "نیلی", "#6366f1", "#a5b4fc"),
-            new AccDef("violet", "بنفش", "#8b5cf6", "#c4b5fd"),
-            new AccDef("pink", "صورتی", "#ec4899", "#f9a8d4"),
-            new AccDef("rose", "رز", "#f43f5e", "#fda4af"),
-            new AccDef("amber", "کهربایی", "#f59e0b", "#fcd34d"),
-            new AccDef("gold", "طلایی", "#eab308", "#fde047"),
-            new AccDef("emerald", "زمردی", "#10b981", "#6ee7b7"),
-            new AccDef("mint", "نعنایی", "#22c55e", "#86efac")
+            new AccDef("teal",    "فیروزه‌ای",    "#4dd0c8"),
+            new AccDef("green",   "سبز",         "#76d68a"),
+            new AccDef("lime",    "لیمویی",      "#bedc50"),
+            new AccDef("sky",     "آبی آسمانی",  "#78c8ff"),
+            new AccDef("blue",    "آبی",         "#3ca0ff"),
+            new AccDef("violet",  "بنفش",        "#8b7bf7"),
+            new AccDef("magenta", "ارغوانی",     "#dc69eb"),
+            new AccDef("rose",    "رز",          "#f08aa8"),
+            new AccDef("crimson", "قرمز",        "#eb5a5f"),
+            new AccDef("orange",  "نارنجی",      "#ff8c46"),
+            new AccDef("amber",   "کهربایی",     "#ffcd69"),
+            new AccDef("ice",     "یخی",         "#aff5eb")
         };
 
         static readonly string[] Themes = { "dark", "glass", "light", "texture" };
-        static readonly string[] ThemeNames = { "تیره", "شیشه‌ای", "روشن", "بافت‌دار" };
+        static readonly string[] ThemeNames = { "تیره", "شیشه‌ای", "روشن", "بافت" };
 
         public override string Id { get { return "wavevolume"; } }
         public override string Title { get { return "موج صدا"; } }
         public override string Category { get { return "tools"; } }
         public override bool HasSettings { get { return true; } }
         protected override bool OwnSurface { get { return true; } }
-        protected override Size BaseSize { get { return new Size(268, 96); } }
+        protected override Size BaseSize { get { return new Size(268, dynamicHeight); } }
         protected override int DefaultRow { get { return 16; } }
 
-        Border card, frameBorder, washLayer, sheenLayer, headScrim, muteBtn;
+        double dynamicHeight = 96;
+        Grid outerGrid;
+        Border card, glassGlaze, glassBevel, frameBorder, washLayer, washLayer2, auroraBlue, auroraPink, sheenTop, sheenBot, headScrim, muteBtn;
         Image texImg;
         TextBlock devTxt, pctTxt;
         System.Windows.Shapes.Path spkPath, w1Path, w2Path, slashPath;
         Canvas waveCanvas;
         readonly List<Rectangle> bars = new List<Rectangle>();
-        Ellipse thumbGlow;
+        Rectangle thumbHalo;
+        double barW = 7.2, barGap = 2.4;
         double dispVol = 50;
+        int cachedVol = 50;
+        bool cachedMuted;
         double tickPhase;
         bool dragging;
         int lastVol = -1;
         bool lastMuted;
-        Window settingsWin;
+        DispatcherTimer animTimer;
+        Brush cachedActiveGrad, cachedInactiveBrush, cachedMutedBrush;
+        Effect cachedPeakGlow, cachedTextShadow;
+        readonly int[] bgGate = new int[1];
+
+        sealed class WaveSnap
+        {
+            public int Vol;
+            public bool Muted;
+            public string ShortDev, FullDev;
+        }
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string ThemeKey { get { return GadgetAssets.Opt(Opts, "theme", "glass"); } }
         string AccKey { get { return GadgetAssets.Opt(Opts, "acc", "sky"); } }
-        int BarCount { get { return GadgetAssets.OptInt(Opts, "bars", 34, 14, 44); } }
-        int RadVal { get { return GadgetAssets.OptInt(Opts, "rad", 12, 6, 22); } }
-        int WashVal { get { return GadgetAssets.OptInt(Opts, "wash", 3, 0, 3); } }
+        int BarCount { get { return GadgetAssets.OptInt(Opts, "bars", 26, 14, 44); } }
+        int RadVal { get { return GadgetAssets.OptInt(Opts, "rad", 14, 6, 26); } }
+        int WashVal { get { return GadgetAssets.OptInt(Opts, "wash", 1, 0, 3); } }
         int FrameVal { get { return GadgetAssets.OptInt(Opts, "frame", 1, 0, 3); } }
-        int StepVal { get { return GadgetAssets.OptInt(Opts, "step", 5, 1, 20); } }
+        int StepVal { get { return GadgetAssets.OptInt(Opts, "step", 1, 1, 20); } }
+        bool TickSound { get { return GadgetAssets.Opt(Opts, "tick", "0") == "1"; } }
+
+        internal TextBlock PercentElement { get { return pctTxt; } }
+        internal Border MuteButtonElement { get { return muteBtn; } }
 
         AccDef CurrentAcc()
         {
             string k = AccKey;
+            if (k == "cyan") k = "teal";
+            else if (k == "emerald" || k == "mint") k = "green";
+            else if (k == "indigo") k = "violet";
+            else if (k == "pink") k = "magenta";
+            else if (k == "gold") k = "amber";
+            else if (k == "red") k = "crimson";
             foreach (var a in Accents) if (a.Key == k) return a;
-            return Accents[3]; // sky
+            return Accents[3]; // sky (#78c8ff)
         }
 
         public WaveWidget(NativeStore store) : base(store)
         {
             PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
             {
-                Audio.SetPercent(Audio.GetPercent() + (e.Delta > 0 ? StepVal : -StepVal));
+                int step = Math.Max(1, StepVal) * 2;
+                Audio.SetPercent(Audio.GetPercent() + (e.Delta > 0 ? step : -step));
                 SyncAudio();
                 e.Handled = true;
             };
@@ -602,7 +739,7 @@ namespace NiHubNative
 
         protected override UIElement BuildContent()
         {
-            var outer = new Grid { Width = 268, Height = 96, FlowDirection = FlowDirection.RightToLeft };
+            outerGrid = new Grid { Width = 268, Height = 96, FlowDirection = FlowDirection.RightToLeft };
 
             card = new Border
             {
@@ -617,67 +754,135 @@ namespace NiHubNative
             texImg = new Image
             {
                 Source = GadgetAssets.Load("WaveVolume.gadget", "images/texture2.png"),
-                Stretch = Stretch.UniformToFill,
+                Stretch = Stretch.Fill,
                 IsHitTestVisible = false,
                 Visibility = Visibility.Collapsed
             };
             layers.Children.Add(texImg);
 
-            // Accent color wash layer (for glass/dark/light)
+            // Frosted diagonal glass glaze (exact WaveVolume.gadget body.glass 145deg highlight layer)
+            var glazeGrad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+            glazeGrad.GradientStops.Add(new GradientStop(Color.FromArgb(48, 255, 255, 255), 0.0));
+            glazeGrad.GradientStops.Add(new GradientStop(Color.FromArgb(14, 255, 255, 255), 0.46));
+            glazeGrad.GradientStops.Add(new GradientStop(Color.FromArgb(28, 170, 210, 255), 1.0));
+            glazeGrad.Freeze();
+            glassGlaze = new Border { IsHitTestVisible = false, Background = glazeGrad };
+            layers.Children.Add(glassGlaze);
+
+            // Accent color wash layers (dual corner radial glows matching WaveVolume.gadget #wash)
             washLayer = new Border { IsHitTestVisible = false };
             layers.Children.Add(washLayer);
+            washLayer2 = new Border { IsHitTestVisible = false };
+            layers.Children.Add(washLayer2);
 
-            // Top glass sheen highlight
-            sheenLayer = new Border
+            // Liquid glass dual inner aurora blobs (exact WaveVolume.gadget #aurora::before sky + #aurora::after rose-pink)
+            auroraBlue = new Border
             {
                 IsHitTestVisible = false,
-                Background = new LinearGradientBrush(
-                    Color.FromArgb(72, 255, 255, 255),
-                    Color.FromArgb(0, 255, 255, 255),
-                    new Point(0.5, 0), new Point(0.5, 0.45))
+                Background = new RadialGradientBrush(Color.FromArgb(105, 120, 210, 255), Color.FromArgb(0, 120, 210, 255))
+                {
+                    Center = new Point(0.28, 0.34),
+                    GradientOrigin = new Point(0.28, 0.34),
+                    RadiusX = 0.62,
+                    RadiusY = 0.86
+                }
             };
-            layers.Children.Add(sheenLayer);
+            layers.Children.Add(auroraBlue);
 
-            // Header scrim for crisp contrast on glass
+            auroraPink = new Border
+            {
+                IsHitTestVisible = false,
+                Background = new RadialGradientBrush(Color.FromArgb(84, 255, 140, 200), Color.FromArgb(0, 255, 140, 200))
+                {
+                    Center = new Point(0.76, 0.66),
+                    GradientOrigin = new Point(0.76, 0.66),
+                    RadiusX = 0.64,
+                    RadiusY = 0.86
+                }
+            };
+            layers.Children.Add(auroraPink);
+
+            // Top-left white glass specular + bottom-right blue rim (exact WaveVolume.gadget body.glass radial gradients)
+            sheenTop = new Border
+            {
+                IsHitTestVisible = false,
+                Background = new RadialGradientBrush(Color.FromArgb(102, 255, 255, 255), Color.FromArgb(0, 255, 255, 255))
+                {
+                    Center = new Point(0.16, -0.10),
+                    GradientOrigin = new Point(0.16, -0.10),
+                    RadiusX = 0.80,
+                    RadiusY = 0.68
+                }
+            };
+            layers.Children.Add(sheenTop);
+
+            sheenBot = new Border
+            {
+                IsHitTestVisible = false,
+                Background = new RadialGradientBrush(Color.FromArgb(56, 120, 190, 255), Color.FromArgb(0, 120, 190, 255))
+                {
+                    Center = new Point(1.08, 1.12),
+                    GradientOrigin = new Point(1.08, 1.12),
+                    RadiusX = 0.68,
+                    RadiusY = 0.62
+                }
+            };
+            layers.Children.Add(sheenBot);
+
+            // Exact WaveVolume.gadget #head subtle top scrim pill behind header
             headScrim = new Border
             {
-                Height = 32,
+                Height = 20,
                 VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(4, 6, 4, 0),
+                CornerRadius = new CornerRadius(9),
                 IsHitTestVisible = false,
                 Background = new LinearGradientBrush(
-                    Color.FromArgb(148, 4, 8, 16),
-                    Color.FromArgb(0, 4, 8, 16), 90)
+                    Color.FromArgb(160, 4, 6, 10),
+                    Color.FromArgb(14, 4, 6, 10), 90)
             };
             layers.Children.Add(headScrim);
 
-            // Content: Header (device name + 23x23 mute button + %) + Wave Canvas
-            var dock = new DockPanel { LastChildFill = true, Margin = new Thickness(12, 7, 12, 7) };
+            // Content: Exact WaveVolume.gadget #head order (visual LEFT -> RIGHT): % | 23x23 mute circle | device name (right)
+            var dock = new DockPanel { LastChildFill = true, Margin = new Thickness(9, 6, 9, 5) };
 
-            var head = new DockPanel { Height = 24, Margin = new Thickness(0, 0, 0, 2) };
+            var head = new Grid { MinHeight = 23, Margin = new Thickness(0, 0, 0, 3), FlowDirection = FlowDirection.LeftToRight };
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            // Right-to-Left: Dock.Left is visual RIGHT (device name), Dock.Right is visual LEFT (mute + pct)
-            var rightGroup = new StackPanel
+            var sh = new DropShadowEffect { Color = Colors.Black, BlurRadius = 4, ShadowDepth = 1, Direction = 270, Opacity = 0.72 };
+            sh.Freeze();
+            cachedTextShadow = sh;
+
+            // Col 0 (visual FAR LEFT): Volume % (#val)
+            pctTxt = new TextBlock
             {
-                Orientation = Orientation.Horizontal,
+                FontFamily = Theme.Font,
+                FontSize = 13.5,
+                FontWeight = FontWeights.ExtraBold,
                 VerticalAlignment = VerticalAlignment.Center,
-                FlowDirection = FlowDirection.LeftToRight
+                Margin = new Thickness(1, 0, 5, 0)
             };
+            Grid.SetColumn(pctTxt, 0);
+            head.Children.Add(pctTxt);
 
-            // 23x23 circular mute button right next to percentage (exact learn-taste #183/#184!)
+            // Col 1 (IMMEDIATELY RIGHT OF %): 23x23 circular mute button (#mute)
             muteBtn = new Border
             {
                 Width = 23, Height = 23,
                 CornerRadius = new CornerRadius(11.5),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0),
-                ToolTip = "بی‌صدا / وصل صدا"
+                ToolTip = L10n.T("بی‌صدا / باصدا", "Mute / Unmute")
             };
-            var iconCanvas = new Canvas { Width = 15, Height = 15, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            spkPath = new System.Windows.Shapes.Path { Data = Geometry.Parse("M2,5.5 L4.8,5.5 L8.2,2.8 L8.2,12.2 L4.8,9.5 L2,9.5 Z") };
-            w1Path = new System.Windows.Shapes.Path { Data = Geometry.Parse("M10,5.2 Q11.8,7.5 10,9.8"), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
-            w2Path = new System.Windows.Shapes.Path { Data = Geometry.Parse("M11.7,3.4 Q14.4,7.5 11.7,11.6"), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
-            slashPath = new System.Windows.Shapes.Path { Data = Geometry.Parse("M2.2,2.2 L12.8,12.8"), StrokeThickness = 1.9, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, Visibility = Visibility.Collapsed };
+            var iconCanvas = new Canvas { Width = 14, Height = 14, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            spkPath = new System.Windows.Shapes.Path { Data = Geometry.Parse("M1.8,5.3 L4.4,5.3 L7.6,2.6 L7.6,11.4 L4.4,8.7 L1.8,8.7 Z") };
+            w1Path = new System.Windows.Shapes.Path { Data = Geometry.Parse("M9.4,5.0 Q11.1,7.0 9.4,9.0"), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            w2Path = new System.Windows.Shapes.Path { Data = Geometry.Parse("M11.0,3.2 Q13.5,7.0 11.0,10.8"), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            slashPath = new System.Windows.Shapes.Path { Data = Geometry.Parse("M2.0,2.0 L12.0,12.0"), StrokeThickness = 1.8, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, Visibility = Visibility.Collapsed };
             iconCanvas.Children.Add(spkPath);
             iconCanvas.Children.Add(w1Path);
             iconCanvas.Children.Add(w2Path);
@@ -685,34 +890,25 @@ namespace NiHubNative
             muteBtn.Child = iconCanvas;
             muteBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
             muteBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; Audio.ToggleMute(); SyncAudio(); };
-            rightGroup.Children.Add(muteBtn);
+            Grid.SetColumn(muteBtn, 1);
+            head.Children.Add(muteBtn);
 
-            pctTxt = new TextBlock
-            {
-                FontFamily = Theme.Font,
-                FontSize = 13.5,
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center,
-                MinWidth = 36,
-                TextAlignment = TextAlignment.Right
-            };
-            rightGroup.Children.Add(pctTxt);
-            DockPanel.SetDock(rightGroup, Dock.Right);
-            head.Children.Add(rightGroup);
-
+            // Col 2 (visual FAR RIGHT): Device short name (#ttl)
             devTxt = new TextBlock
             {
-                FontFamily = new FontFamily("Segoe UI"),
-                FontSize = 11.5,
+                FontFamily = Theme.Font,
+                FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 FlowDirection = FlowDirection.LeftToRight,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(6, 0, 0, 0),
+                TextAlignment = TextAlignment.Right,
+                Margin = new Thickness(4, 0, 1, 0),
                 Cursor = Cursors.Hand
             };
             devTxt.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; OpenDeviceMenu(); };
+            Grid.SetColumn(devTxt, 2);
             head.Children.Add(devTxt);
 
             DockPanel.SetDock(head, Dock.Top);
@@ -720,16 +916,33 @@ namespace NiHubNative
 
             waveCanvas = new Canvas
             {
-                Height = 54,
+                Width = 250,
+                Height = 56,
                 Background = Brushes.Transparent,
                 ClipToBounds = true,
-                Cursor = Cursors.Hand,
+                Cursor = Cursors.SizeWE,
                 FlowDirection = FlowDirection.LeftToRight
             };
             WireWaveInput();
             dock.Children.Add(waveCanvas);
 
             layers.Children.Add(dock);
+
+            // Inner white glass edge bevel (exact inset 0 1px 0 rgba(255,255,255,.62) + side/bottom highlight)
+            var bevelBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            bevelBrush.GradientStops.Add(new GradientStop(Color.FromArgb(158, 255, 255, 255), 0.0));
+            bevelBrush.GradientStops.Add(new GradientStop(Color.FromArgb(66, 255, 255, 255), 0.35));
+            bevelBrush.GradientStops.Add(new GradientStop(Color.FromArgb(52, 255, 255, 255), 1.0));
+            bevelBrush.Freeze();
+            glassBevel = new Border
+            {
+                CornerRadius = new CornerRadius(RadVal),
+                BorderThickness = new Thickness(1),
+                BorderBrush = bevelBrush,
+                Margin = new Thickness(1),
+                IsHitTestVisible = false
+            };
+            layers.Children.Add(glassBevel);
 
             frameBorder = new Border
             {
@@ -740,32 +953,78 @@ namespace NiHubNative
             layers.Children.Add(frameBorder);
 
             card.Child = layers;
-            outer.Children.Add(card);
+            outerGrid.Children.Add(card);
 
             RebuildBars();
             ApplySkin();
-            dispVol = Audio.GetPercent();
-            SyncAudio();
+            cachedVol = Audio.GetPercent();
+            cachedMuted = Audio.Muted;
+            dispVol = cachedMuted ? 0 : cachedVol;
+            SyncAudioNow();
+            AnimateWave();
 
-            var anim = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
-            anim.Tick += delegate { if (IsVisible) AnimateWave(); };
-            IsVisibleChanged += delegate { if (IsVisible) { SyncAudio(); anim.Start(); } else anim.Stop(); };
-            Closed += delegate { anim.Stop(); };
-            anim.Start();
-            WhileVisible(TimeSpan.FromMilliseconds(850), SyncAudio);
-            return outer;
+            // Demand-driven animation timer: runs ONLY during drag or volume transition -> 0.00% idle CPU!
+            animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+            animTimer.Tick += delegate
+            {
+                if (!IsVisible) { animTimer.Stop(); return; }
+                AnimateWave();
+                int target = cachedMuted ? 0 : cachedVol;
+                if (!dragging && Math.Abs(dispVol - target) < 0.25)
+                {
+                    dispVol = target;
+                    AnimateWave();
+                    animTimer.Stop();
+                }
+            };
+            IsVisibleChanged += delegate { if (IsVisible) SyncAudioAsync(); else animTimer.Stop(); };
+            Closed += delegate { animTimer.Stop(); };
+            WhileVisible(TimeSpan.FromMilliseconds(1800), SyncAudioAsync);
+            return outerGrid;
+        }
+
+        protected override void OnGlobalFontScaleChanged()
+        {
+            if (card == null || outerGrid == null) return;
+            double f = Math.Max(1.0, GlobalFontFactor);
+            double newH = Math.Round(96.0 + (f - 1.0) * 18.0);
+            if (Math.Abs(newH - dynamicHeight) > 0.5)
+            {
+                dynamicHeight = newH;
+                outerGrid.Height = dynamicHeight;
+                card.Height = dynamicHeight;
+                ApplyScale();
+                GadgetAssets.SetRoundClip(card, RadVal);
+            }
+        }
+
+        void EnsureAnim()
+        {
+            if (animTimer != null && !animTimer.IsEnabled && IsVisible) animTimer.Start();
         }
 
         void WireWaveInput()
         {
             Action<MouseEventArgs> setFromMouse = delegate(MouseEventArgs e)
             {
-                double w = waveCanvas.ActualWidth > 10 ? waveCanvas.ActualWidth : 244;
+                double w = waveCanvas.ActualWidth > 10 ? waveCanvas.ActualWidth : 250;
                 Point p = e.GetPosition(waveCanvas);
-                int pct = (int)Math.Round(Math.Max(0, Math.Min(1, p.X / w)) * 100);
-                Audio.SetPercent(pct);
-                dispVol = pct;
-                SyncAudio();
+                int step = Math.Max(1, StepVal);
+                int raw = (int)Math.Round(Math.Max(0, Math.Min(1, p.X / w)) * 100);
+                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(raw / (double)step) * step));
+                if (pct != cachedVol)
+                {
+                    if (TickSound && Math.Abs(pct - cachedVol) >= 4)
+                    {
+                        try { System.Media.SystemSounds.Beep.Play(); } catch { }
+                    }
+                    Audio.SetPercent(pct);
+                    cachedVol = pct;
+                    cachedMuted = false;
+                    dispVol = pct;
+                    SyncAudioNow();
+                    AnimateWave();
+                }
             };
             waveCanvas.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
@@ -793,18 +1052,29 @@ namespace NiHubNative
         {
             waveCanvas.Children.Clear();
             bars.Clear();
-            thumbGlow = new Ellipse { Width = 36, Height = 36, IsHitTestVisible = false, Opacity = 0.25 };
-            waveCanvas.Children.Add(thumbGlow);
 
-            int n = BarCount;
-            double w = 244;
-            double step = w / n;
-            double bw = Math.Max(2.2, Math.Min(6.5, step * 0.56));
+            // Exact WaveVolume.gadget/app.js:148-154 vertical 28px soft halo band
+            thumbHalo = new Rectangle { Width = 28, Height = 53, IsHitTestVisible = false };
+            Canvas.SetTop(thumbHalo, 2);
+            waveCanvas.Children.Add(thumbHalo);
+
+            // Exact WaveVolume.gadget/app.js:97-103 bar width & gap formula
+            const double W = 250.0;
+            int n = Math.Max(8, Math.Min(64, BarCount));
+            barGap = n > 34 ? 1.6 : 2.4;
+            barW = (W - 2.0 - barGap * (n - 1)) / n;
+            if (barW < 1.2)
+            {
+                barW = 1.2;
+                barGap = Math.Max(0.8, (W - 2.0 - barW * n) / (n - 1));
+            }
+            double rad = Math.Min(barW / 2.0, 2.4);
+
             for (int i = 0; i < n; i++)
             {
-                var r = new Rectangle { Width = bw, Height = 8, RadiusX = bw / 2, RadiusY = bw / 2, IsHitTestVisible = false };
-                Canvas.SetLeft(r, i * step + (step - bw) / 2);
-                Canvas.SetTop(r, 23);
+                var r = new Rectangle { Width = barW, Height = 9, RadiusX = rad, RadiusY = rad, IsHitTestVisible = false };
+                Canvas.SetLeft(r, 1.0 + i * (barW + barGap));
+                Canvas.SetTop(r, 24);
                 waveCanvas.Children.Add(r);
                 bars.Add(r);
             }
@@ -814,278 +1084,384 @@ namespace NiHubNative
         {
             string th = ThemeKey;
             var acc = CurrentAcc();
-            Color ca = GadgetAssets.Hex(acc.A);
-            Color cb = GadgetAssets.Hex(acc.B);
+            Color c = GadgetAssets.Hex(acc.Hex);
             bool isLight = th == "light";
+            bool isGlass = th == "glass";
             double op = GadgetAssets.OpacityFactor(Opts, 235);
 
             card.CornerRadius = new CornerRadius(RadVal);
+            glassBevel.CornerRadius = new CornerRadius(Math.Max(0, RadVal - 1));
             frameBorder.CornerRadius = new CornerRadius(RadVal);
-            card.Opacity = op;
+            GadgetAssets.SetRoundClip(card, RadVal);
+            card.Opacity = 1.0;
 
             texImg.Visibility = th == "texture" ? Visibility.Visible : Visibility.Collapsed;
-            sheenLayer.Visibility = (th == "glass" || th == "dark") ? Visibility.Visible : Visibility.Collapsed;
-            headScrim.Visibility = th == "glass" ? Visibility.Visible : Visibility.Collapsed;
+            texImg.Opacity = th == "texture" ? 0.78 : 0;
+            glassGlaze.Visibility = isGlass ? Visibility.Visible : Visibility.Collapsed;
+            glassBevel.Visibility = isGlass ? Visibility.Visible : Visibility.Collapsed;
+            auroraBlue.Visibility = isGlass ? Visibility.Visible : Visibility.Collapsed;
+            auroraPink.Visibility = isGlass ? Visibility.Visible : Visibility.Collapsed;
+            sheenTop.Visibility = isGlass ? Visibility.Visible : Visibility.Collapsed;
+            sheenBot.Visibility = isGlass ? Visibility.Visible : Visibility.Collapsed;
+            headScrim.Visibility = Visibility.Visible;
 
-            if (th == "glass")
+            if (isGlass)
             {
-                card.Background = GadgetAssets.Grad(Color.FromArgb(142, 22, 30, 44), Color.FromArgb(118, 12, 18, 28), 165);
+                // Exact WaveVolume.gadget body.glass #card: translucent liquid glass (rgba 10,14,20 .52 -> .40)
+                byte a1 = (byte)Math.Max(55, Math.Min(170, Math.Round(124 * op)));
+                byte a2 = (byte)Math.Max(42, Math.Min(145, Math.Round(96 * op)));
+                card.Background = GadgetAssets.Grad(Color.FromArgb(a1, 10, 14, 20), Color.FromArgb(a2, 10, 14, 20), 180);
+                headScrim.Background = new LinearGradientBrush(Color.FromArgb(165, 4, 6, 10), Color.FromArgb(14, 4, 6, 10), 90);
             }
-            else if (th == "light")
+            else if (isLight)
             {
-                card.Background = GadgetAssets.Grad(GadgetAssets.Hex("#f7f4ee"), GadgetAssets.Hex("#eae5dc"), 165);
+                byte al = (byte)Math.Max(140, Math.Min(255, Math.Round(248 * op)));
+                card.Background = GadgetAssets.Grad(Color.FromArgb(al, 247, 244, 238), Color.FromArgb(al, 234, 229, 220), 180);
+                headScrim.Background = new LinearGradientBrush(Color.FromArgb(158, 255, 255, 255), Color.FromArgb(40, 255, 255, 255), 90);
             }
             else if (th == "texture")
             {
-                card.Background = GadgetAssets.HexBrush("#161922");
+                card.Background = new SolidColorBrush(Color.FromArgb(190, 16, 20, 28));
+                headScrim.Background = new LinearGradientBrush(Color.FromArgb(170, 4, 6, 10), Color.FromArgb(15, 4, 6, 10), 90);
             }
             else
             {
-                card.Background = GadgetAssets.Grad(GadgetAssets.Hex("#181f2c"), GadgetAssets.Hex("#0d121b"), 165);
+                byte ad1 = (byte)Math.Max(120, Math.Min(245, Math.Round(237 * op)));
+                byte ad2 = (byte)Math.Max(120, Math.Min(248, Math.Round(242 * op)));
+                card.Background = GadgetAssets.Grad(Color.FromArgb(ad1, 30, 34, 44), Color.FromArgb(ad2, 15, 18, 25), 180);
+                headScrim.Background = new LinearGradientBrush(Color.FromArgb(128, 6, 9, 14), Color.FromArgb(30, 6, 9, 14), 90);
             }
 
-            // Color wash intensity (0..3)
-            byte washA = (byte)(WashVal == 0 ? 0 : WashVal == 1 ? 30 : WashVal == 2 ? 56 : 86);
+            // Exact WaveVolume.gadget/app.js:70 #wash opacity levels: [0, .10, .18, .28]
+            byte washA = (byte)(WashVal == 0 ? 0 : WashVal == 1 ? 26 : WashVal == 2 ? 46 : 72);
             if (washA > 0)
             {
-                var rg = new RadialGradientBrush(GadgetAssets.WithAlpha(ca, washA), Color.FromArgb(0, ca.R, ca.G, ca.B))
+                washLayer.Background = new RadialGradientBrush(GadgetAssets.WithAlpha(c, washA), Color.FromArgb(0, c.R, c.G, c.B))
                 {
-                    Center = new Point(0.28, 0.78),
-                    GradientOrigin = new Point(0.28, 0.78),
+                    Center = new Point(0.14, -0.12),
+                    GradientOrigin = new Point(0.14, -0.12),
                     RadiusX = 0.85,
-                    RadiusY = 0.95
+                    RadiusY = 0.90
                 };
-                washLayer.Background = rg;
-            }
-            else washLayer.Background = Brushes.Transparent;
-
-            // Frame style (0=none, 1=subtle, 2=accent glow, 3=prismatic glass)
-            if (FrameVal == 0)
-                frameBorder.BorderBrush = Brushes.Transparent;
-            else if (FrameVal == 1)
-                frameBorder.BorderBrush = isLight ? GadgetAssets.HexBrush("#0f172a", 30) : GadgetAssets.HexBrush("#ffffff", 48);
-            else if (FrameVal == 2)
-                frameBorder.BorderBrush = new SolidColorBrush(GadgetAssets.WithAlpha(cb, 150));
-            else
-                frameBorder.BorderBrush = GadgetAssets.Grad(GadgetAssets.WithAlpha(cb, 190), Color.FromArgb(140, 255, 255, 255), 135);
-
-            var textBrush = GadgetAssets.HexBrush(isLight ? "#101828" : "#f8fafc");
-            devTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#334155" : "#e2e8f0");
-            pctTxt.Foreground = textBrush;
-            if (!isLight)
-            {
-                var sh = new DropShadowEffect { BlurRadius = 4, ShadowDepth = 1, Opacity = 0.7, Color = Colors.Black };
-                devTxt.Effect = sh;
-                pctTxt.Effect = sh;
+                washLayer2.Background = new RadialGradientBrush(GadgetAssets.WithAlpha(c, (byte)(washA * 0.80)), Color.FromArgb(0, c.R, c.G, c.B))
+                {
+                    Center = new Point(1.12, 1.18),
+                    GradientOrigin = new Point(1.12, 1.18),
+                    RadiusX = 0.78,
+                    RadiusY = 0.84
+                };
             }
             else
             {
-                devTxt.Effect = null;
-                pctTxt.Effect = null;
+                washLayer.Background = Brushes.Transparent;
+                washLayer2.Background = Brushes.Transparent;
             }
 
-            thumbGlow.Fill = new RadialGradientBrush(GadgetAssets.WithAlpha(cb, 180), Color.FromArgb(0, ca.R, ca.G, ca.B));
-            UpdateMuteButtonVisual(Audio.Muted);
+            // Exact WaveVolume.gadget/app.css:89-100 & app.js:76 frameBorder:
+            // Prismatic rainbow frame ONLY on glass theme when FrameVal > 0!
+            if (isGlass && FrameVal > 0)
+            {
+                byte fa = FrameVal >= 3 ? (byte)242 : FrameVal == 2 ? (byte)215 : (byte)135;
+                var prism = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+                prism.GradientStops.Add(new GradientStop(Color.FromArgb(fa, 255, 90, 150), 0.00));
+                prism.GradientStops.Add(new GradientStop(Color.FromArgb(fa, 255, 196, 90), 0.20));
+                prism.GradientStops.Add(new GradientStop(Color.FromArgb(fa, 120, 255, 200), 0.44));
+                prism.GradientStops.Add(new GradientStop(Color.FromArgb(fa, 90, 170, 255), 0.66));
+                prism.GradientStops.Add(new GradientStop(Color.FromArgb(fa, 180, 120, 255), 0.86));
+                prism.GradientStops.Add(new GradientStop(Color.FromArgb(fa, 255, 90, 150), 1.00));
+                prism.Freeze();
+                frameBorder.BorderThickness = new Thickness(FrameVal >= 3 ? 2.4 : FrameVal == 2 ? 1.6 : 1.2);
+                frameBorder.BorderBrush = prism;
+            }
+            else if (isGlass)
+            {
+                frameBorder.BorderThickness = new Thickness(1.0);
+                frameBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(77, 255, 255, 255));
+            }
+            else if (isLight)
+            {
+                frameBorder.BorderThickness = new Thickness(1.0);
+                frameBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(41, 60, 50, 35));
+            }
+            else
+            {
+                frameBorder.BorderThickness = new Thickness(1.0);
+                frameBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(th == "texture" ? (byte)41 : (byte)18, 255, 255, 255));
+            }
+
+            devTxt.Foreground = GadgetAssets.HexBrush(isLight ? "#3d372c" : "#f2f7fb");
+            pctTxt.Foreground = new SolidColorBrush(c);
+            devTxt.Effect = isLight ? null : cachedTextShadow;
+            pctTxt.Effect = isLight ? null : cachedTextShadow;
+
+            // Exact WaveVolume.gadget/app.js:134-142 active bar gradient (rgb -> rgba .55) + dim/muted fills
+            cachedActiveGrad = GadgetAssets.Grad(c, Color.FromArgb(140, c.R, c.G, c.B), 180);
+            cachedInactiveBrush = isLight
+                ? new SolidColorBrush(Color.FromArgb(76, 70, 62, 50))
+                : new SolidColorBrush(Color.FromArgb(56, 255, 255, 255));
+            cachedMutedBrush = isLight
+                ? new SolidColorBrush(Color.FromArgb(72, 120, 60, 60))
+                : new SolidColorBrush(Color.FromArgb(77, 224, 122, 122));
+
+            var pkGlow = new DropShadowEffect { Color = c, BlurRadius = 9, ShadowDepth = 0, Opacity = 0.72 };
+            pkGlow.Freeze();
+            cachedPeakGlow = pkGlow;
+
+            var haloGrad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
+            haloGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, c.R, c.G, c.B), 0.0));
+            haloGrad.GradientStops.Add(new GradientStop(Color.FromArgb(68, c.R, c.G, c.B), 0.5));
+            haloGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, c.R, c.G, c.B), 1.0));
+            haloGrad.Freeze();
+            thumbHalo.Fill = haloGrad;
+
+            UpdateMuteButtonVisual(cachedMuted);
+            if (bars.Count > 0) AnimateWave();
         }
 
         void UpdateMuteButtonVisual(bool muted)
         {
             var acc = CurrentAcc();
-            Color ca = GadgetAssets.Hex(acc.A);
-            Color cb = GadgetAssets.Hex(acc.B);
+            Color ca = GadgetAssets.Hex(acc.Hex);
             if (muted)
             {
-                Color red = GadgetAssets.Hex("#e5484d");
-                muteBtn.Background = new SolidColorBrush(Color.FromArgb(56, red.R, red.G, red.B));
-                muteBtn.BorderBrush = new SolidColorBrush(red);
-                spkPath.Fill = new SolidColorBrush(red);
+                // Exact WaveVolume.gadget .mu-in:checked ~ .mu-face: solid crimson circle (#E5484D) + crisp white speaker + slash!
+                Color red = GadgetAssets.Hex("#E5484D");
+                muteBtn.Background = new SolidColorBrush(red);
+                muteBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(88, 255, 255, 255));
+                spkPath.Fill = Brushes.White;
                 w1Path.Visibility = Visibility.Collapsed;
                 w2Path.Visibility = Visibility.Collapsed;
                 slashPath.Visibility = Visibility.Visible;
-                slashPath.Stroke = new SolidColorBrush(red);
+                slashPath.Stroke = Brushes.White;
             }
             else
             {
-                muteBtn.Background = new SolidColorBrush(Color.FromArgb(40, ca.R, ca.G, ca.B));
-                muteBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(150, cb.R, cb.G, cb.B));
-                var fg = ThemeKey == "light" ? new SolidColorBrush(ca) : new SolidColorBrush(cb);
-                spkPath.Fill = fg;
-                w1Path.Stroke = fg;
-                w2Path.Stroke = fg;
+                // Exact WaveVolume.gadget .mu-face: solid accent circle + crisp white speaker & waves!
+                muteBtn.Background = new SolidColorBrush(ca);
+                muteBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(72, 255, 255, 255));
+                spkPath.Fill = Brushes.White;
+                w1Path.Stroke = Brushes.White;
+                w2Path.Stroke = Brushes.White;
                 w1Path.Visibility = Visibility.Visible;
                 w2Path.Visibility = Visibility.Visible;
                 slashPath.Visibility = Visibility.Collapsed;
             }
         }
 
-        void SyncAudio()
+        WaveSnap ReadWaveSnap()
         {
-            int vol = Audio.GetPercent();
-            bool muted = Audio.Muted;
-            string shortDev = Audio.ShortDeviceName();
-            string fullDev = CoreAudio.Available() ? CoreAudio.GetDefaultOutputName() : shortDev;
-            devTxt.Text = shortDev;
-            devTxt.ToolTip = fullDev;
-            if (vol != lastVol || muted != lastMuted)
+            var c = CoreAudio.GetOutputSnapshot(false);
+            string full = c.DeviceName ?? "";
+            int p = full.IndexOf(" (", StringComparison.Ordinal);
+            string sh = String.IsNullOrEmpty(full) ? "موج صدا" : (p > 0 ? full.Substring(0, p).Trim() : full.Trim());
+            return new WaveSnap
             {
-                lastVol = vol;
-                lastMuted = muted;
-                pctTxt.Text = muted ? "بی‌صدا" : Persian.Digits(vol) + "٪";
-                UpdateMuteButtonVisual(muted);
+                Vol = c.Available ? c.Volume : Audio.GetPercent(),
+                Muted = c.Available ? c.Muted : Audio.Muted,
+                ShortDev = sh,
+                FullDev = String.IsNullOrEmpty(full) ? sh : full
+            };
+        }
+
+        void SyncAudioAsync()
+        {
+            if (dragging) return;
+            GadgetAssets.RunBgGate(bgGate, ReadWaveSnap, ApplyWaveSnap, Dispatcher);
+        }
+
+        void SyncAudioNow() { ApplyWaveSnap(ReadWaveSnap()); }
+        void SyncAudio() { SyncAudioNow(); }
+
+        void ApplyWaveSnap(WaveSnap s)
+        {
+            if (s == null) return;
+            cachedVol = s.Vol;
+            cachedMuted = s.Muted;
+            if (devTxt.Text != s.ShortDev)
+            {
+                devTxt.Text = s.ShortDev;
+                devTxt.ToolTip = s.FullDev;
             }
+            if (s.Vol != lastVol || s.Muted != lastMuted)
+            {
+                lastVol = s.Vol;
+                lastMuted = s.Muted;
+                pctTxt.Text = s.Muted ? L10n.T("بی‌صدا", "Muted") : L10n.Num(s.Vol) + (L10n.IsEn ? "%" : "٪");
+                UpdateMuteButtonVisual(s.Muted);
+                EnsureAnim();
+            }
+        }
+
+        public override void RefreshLocalization()
+        {
+            base.RefreshLocalization();
+            lastVol = -1;
+            if (pctTxt != null) pctTxt.Text = cachedMuted ? L10n.T("بی‌صدا", "Muted") : L10n.Num(cachedVol) + (L10n.IsEn ? "%" : "٪");
+            if (muteBtn != null) muteBtn.ToolTip = L10n.T("بی‌صدا / باصدا", "Mute / Unmute");
         }
 
         void AnimateWave()
         {
-            tickPhase += 0.075;
-            int target = Audio.Muted ? 0 : Audio.GetPercent();
-            dispVol += (target - dispVol) * 0.25;
-            double v = Math.Max(0, Math.Min(1, dispVol / 100.0));
-            bool muted = Audio.Muted;
-            bool isLight = ThemeKey == "light";
-            var acc = CurrentAcc();
-            Color ca = GadgetAssets.Hex(acc.A);
-            Color cb = GadgetAssets.Hex(acc.B);
-            float peak = (!muted && CoreAudio.Available()) ? CoreAudio.GetPeak() : 0f;
+            tickPhase += 0.055;
+            int target = cachedMuted ? 0 : cachedVol;
+            dispVol += (target - dispVol) * 0.34;
+            double p = Math.Max(0, Math.Min(1, dispVol / 100.0));
+            bool muted = cachedMuted;
 
-            double H = 54, mid = H / 2.0, maxH = H * 0.84;
+            // Exact WaveVolume.gadget/app.js:101-154 bar heights & vertical halo
+            const double TOP = 2.0, H0 = 53.0;
             int n = bars.Count;
-            var activeGrad = GadgetAssets.Grad(cb, ca, 180);
-            var inactiveBrush = GadgetAssets.HexBrush(isLight ? "#0f172a" : "#ffffff", (byte)(isLight ? 42 : 44));
-            var mutedBrush = GadgetAssets.HexBrush("#e5484d", 90);
+            var activeGrad = cachedActiveGrad ?? GadgetAssets.HexBrush("#78c8ff");
+            var inactiveBrush = cachedInactiveBrush ?? GadgetAssets.HexBrush("#ffffff", 56);
+            var mutedBrush = cachedMutedBrush ?? GadgetAssets.HexBrush("#e07a7a", 77);
 
-            Canvas.SetLeft(thumbGlow, v * 244 - 18);
-            Canvas.SetTop(thumbGlow, mid - 18);
-            thumbGlow.Opacity = muted ? 0 : 0.34;
+            double px = 1.0 + Math.Max(0, n - 1) * (barW + barGap) * p + barW / 2.0;
+            Canvas.SetLeft(thumbHalo, px - 14.0);
+            thumbHalo.Opacity = muted ? 0.35 : 1.0;
 
             for (int i = 0; i < n; i++)
             {
-                double u = n > 1 ? (double)i / (n - 1) : 0;
-                double d = Math.Abs(u - v);
-                // Exact WaveVolume app.js Gaussian peak around volume thumb + gentle ambient ripple
-                double bell = Math.Exp(-(d * d) / 0.055);
-                double ripple = 0.5 + 0.5 * Math.Sin(tickPhase - u * 7.2);
-                double baseH = 0.16 + 0.12 * ripple + peak * 0.32 * (0.4 + 0.6 * ripple);
-                double hNorm = muted ? 0.14 : Math.Min(1.0, baseH + bell * (0.62 + 0.14 * Math.Sin(tickPhase * 1.4)) * (0.28 + 0.72 * v));
-                double bh = Math.Max(4.0, hNorm * maxH);
+                double u = n <= 1 ? 1.0 : (double)i / (n - 1);
+                double d = u - p;
+                double env = Math.Exp(-(d * d) / 0.085);
+                double bh = H0 * (0.17 + 0.83 * env);
+                double rip = Math.Sin(tickPhase - u * 7.2) * H0 * 0.055 * Math.Exp(-Math.Abs(d) * 1.7);
+                bh += (muted ? rip * 0.35 : rip);
+                bh = Math.Max(3.0, Math.Min(H0, bh));
+
                 Rectangle bar = bars[i];
                 bar.Height = bh;
-                Canvas.SetTop(bar, mid - bh / 2.0);
-                if (muted) bar.Fill = mutedBrush;
-                else if (u <= v + 0.015) bar.Fill = activeGrad;
-                else bar.Fill = inactiveBrush;
+                Canvas.SetTop(bar, TOP + (H0 - bh) / 2.0);
+                bool on = u <= p + 0.0001 && !muted;
+                if (on)
+                {
+                    bar.Fill = activeGrad;
+                    bar.Effect = Math.Abs(d) < 0.06 ? cachedPeakGlow : null;
+                }
+                else
+                {
+                    bar.Fill = muted ? mutedBrush : inactiveBrush;
+                    bar.Effect = null;
+                }
             }
         }
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-
-            var secTh = GadgetAssets.SettingsSection("پوسته");
-            var wpTh = new WrapPanel();
-            Action rTh = null;
-            rTh = delegate
+            GadgetAssets.ShowSettings(Id, delegate
             {
-                wpTh.Children.Clear();
-                for (int i = 0; i < Themes.Length; i++)
-                {
-                    string k = Themes[i];
-                    wpTh.Children.Add(GadgetAssets.SettingsPill(ThemeNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); rTh(); }));
-                }
-            };
-            rTh();
-            secTh.Children.Add(wpTh);
-            root.Children.Add(secTh);
+                var root = new StackPanel();
 
-            var secAcc = GadgetAssets.SettingsSection("رنگ موج");
-            var wpAcc = new WrapPanel();
-            Action rAcc = null;
-            rAcc = delegate
-            {
-                wpAcc.Children.Clear();
-                foreach (var a in Accents)
+                var secTh = GadgetAssets.SettingsSection("تم");
+                var wpTh = new WrapPanel();
+                Action rTh = null;
+                rTh = delegate
                 {
-                    var ca = a;
-                    bool sel = AccKey == ca.Key;
-                    var b = new Button
+                    wpTh.Children.Clear();
+                    for (int i = 0; i < Themes.Length; i++)
                     {
-                        Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6),
-                        Background = GadgetAssets.Grad(GadgetAssets.Hex(ca.A), GadgetAssets.Hex(ca.B), 135),
-                        BorderBrush = sel ? Brushes.White : GadgetAssets.HexBrush("#ffffff", 70),
-                        BorderThickness = new Thickness(sel ? 2.5 : 1),
-                        Cursor = Cursors.Hand, ToolTip = ca.Name
-                    };
-                    b.Click += delegate { Opts["acc"] = ca.Key; ScheduleSave(); ApplySkin(); rAcc(); };
-                    wpAcc.Children.Add(b);
-                }
-            };
-            rAcc();
-            secAcc.Children.Add(wpAcc);
-            root.Children.Add(secAcc);
+                        string k = Themes[i];
+                        wpTh.Children.Add(GadgetAssets.SettingsPill(ThemeNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); rTh(); }));
+                    }
+                };
+                rTh();
+                secTh.Children.Add(wpTh);
+                root.Children.Add(secTh);
 
-            var secWash = GadgetAssets.SettingsSection("ته‌رنگ شیشه (Wash)");
-            var wpWash = new WrapPanel();
-            string[] wNames = { "خاموش", "ملایم", "متوسط", "پررنگ" };
-            Action rWash = null;
-            rWash = delegate
-            {
-                wpWash.Children.Clear();
-                for (int i = 0; i <= 3; i++)
+                var secWash = GadgetAssets.SettingsSection("هالهٔ رنگی");
+                var wpWash = new WrapPanel();
+                string[] wNames = { "خاموش", "ملایم", "متوسط", "پررنگ" };
+                Action rWash = null;
+                rWash = delegate
                 {
-                    int ci = i;
-                    wpWash.Children.Add(GadgetAssets.SettingsPill(wNames[i], WashVal == ci, delegate { Opts["wash"] = ci.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rWash(); }));
-                }
-            };
-            rWash();
-            secWash.Children.Add(wpWash);
-            root.Children.Add(secWash);
+                    wpWash.Children.Clear();
+                    for (int i = 0; i <= 3; i++)
+                    {
+                        int ci = i;
+                        wpWash.Children.Add(GadgetAssets.SettingsPill(wNames[i], WashVal == ci, delegate { Opts["wash"] = ci.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rWash(); }));
+                    }
+                };
+                rWash();
+                secWash.Children.Add(wpWash);
+                root.Children.Add(secWash);
 
-            var secFrame = GadgetAssets.SettingsSection("قاب دور کارت");
-            var wpFrame = new WrapPanel();
-            string[] fNames = { "بدون قاب", "ظریف", "درخشش لهجه", "شیشه منشوری" };
-            Action rFrame = null;
-            rFrame = delegate
-            {
-                wpFrame.Children.Clear();
-                for (int i = 0; i <= 3; i++)
+                var secAcc = GadgetAssets.SettingsSection("لهجه");
+                var wpAcc = new WrapPanel();
+                Action rAcc = null;
+                rAcc = delegate
                 {
-                    int ci = i;
-                    wpFrame.Children.Add(GadgetAssets.SettingsPill(fNames[i], FrameVal == ci, delegate { Opts["frame"] = ci.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rFrame(); }));
-                }
-            };
-            rFrame();
-            secFrame.Children.Add(wpFrame);
-            root.Children.Add(secFrame);
+                    wpAcc.Children.Clear();
+                    foreach (var a in Accents)
+                    {
+                        var ca = a;
+                        wpAcc.Children.Add(GadgetAssets.SettingsSwatch(ca.Hex, AccKey == ca.Key, delegate { Opts["acc"] = ca.Key; ScheduleSave(); ApplySkin(); rAcc(); }));
+                    }
+                };
+                rAcc();
+                secAcc.Children.Add(wpAcc);
+                root.Children.Add(secAcc);
 
-            var secBars = GadgetAssets.SettingsSection("تعداد ستون‌های موج");
-            var wpBars = new WrapPanel();
-            Action rBars = null;
-            rBars = delegate
-            {
-                wpBars.Children.Clear();
-                foreach (int bc in new[] { 14, 20, 26, 34, 44 })
+                var secFrame = GadgetAssets.SettingsSection("فریم دورِ کارت");
+                var wpFrame = new WrapPanel();
+                string[] fNames = { "خاموش", "نازک", "متوسط", "پررنگ" };
+                Action rFrame = null;
+                rFrame = delegate
                 {
-                    int c = bc;
-                    wpBars.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(c), BarCount == c, delegate { Opts["bars"] = c.ToString(CultureInfo.InvariantCulture); ScheduleSave(); RebuildBars(); rBars(); }));
-                }
-            };
-            rBars();
-            secBars.Children.Add(wpBars);
-            root.Children.Add(secBars);
+                    wpFrame.Children.Clear();
+                    for (int i = 0; i <= 3; i++)
+                    {
+                        int ci = i;
+                        wpFrame.Children.Add(GadgetAssets.SettingsPill(fNames[i], FrameVal == ci, delegate { Opts["frame"] = ci.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rFrame(); }));
+                    }
+                };
+                rFrame();
+                secFrame.Children.Add(wpFrame);
+                root.Children.Add(secFrame);
 
-            var secRad = GadgetAssets.SettingsSection("گردی گوشه و شفافیت");
-            var radSl = new Slider { Minimum = 6, Maximum = 22, Value = RadVal, FlowDirection = FlowDirection.LeftToRight, Margin = new Thickness(0, 0, 0, 6) };
-            radSl.ValueChanged += delegate { Opts["rad"] = ((int)radSl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            var opSl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 235, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            opSl.ValueChanged += delegate { Opts["opacity"] = ((int)opSl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            secRad.Children.Add(radSl);
-            secRad.Children.Add(opSl);
-            root.Children.Add(secRad);
+                var secBars = GadgetAssets.SettingsSection("تعداد ستون‌ها");
+                var wpBars = new WrapPanel();
+                Action rBars = null;
+                rBars = delegate
+                {
+                    wpBars.Children.Clear();
+                    foreach (int bc in new[] { 14, 20, 26, 34, 44 })
+                    {
+                        int c = bc;
+                        wpBars.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(c), BarCount == c, delegate { Opts["bars"] = c.ToString(CultureInfo.InvariantCulture); ScheduleSave(); RebuildBars(); AnimateWave(); rBars(); }));
+                    }
+                };
+                rBars();
+                secBars.Children.Add(wpBars);
+                root.Children.Add(secBars);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات موج صدا", 340, 470, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var secStep = GadgetAssets.SettingsSection("گام تغییر صدا (٪)");
+                var wpStep = new WrapPanel();
+                Action rStep = null;
+                rStep = delegate
+                {
+                    wpStep.Children.Clear();
+                    foreach (int st in new[] { 1, 2, 5, 10 })
+                    {
+                        int cs = st;
+                        wpStep.Children.Add(GadgetAssets.SettingsPill(Persian.Digits(cs) + "٪", StepVal == cs, delegate { Opts["step"] = cs.ToString(CultureInfo.InvariantCulture); ScheduleSave(); rStep(); }));
+                    }
+                };
+                rStep();
+                secStep.Children.Add(wpStep);
+                root.Children.Add(secStep);
+
+                root.Children.Add(GadgetAssets.SettingsToggle("صدای تیک هنگام کشیدن", TickSound, on => { Opts["tick"] = on ? "1" : "0"; ScheduleSave(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("گردی گوشه", 6, 22, RadVal, 1,
+                    v => Persian.Digits((int)Math.Round(v)) + " px",
+                    v => { Opts["rad"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 235, 60, 255), 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { Opts["opacity"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات موج صدا", 360, 580, root);
+            });
         }
     }
 
@@ -1135,11 +1511,13 @@ namespace NiHubNative
         Action handler;
         bool clearArmed;
         DispatcherTimer armTimer;
-        Window settingsWin;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string BgKey { get { return GadgetAssets.Opt(Opts, "bg", "dark"); } }
         string AccKey { get { return GadgetAssets.Opt(Opts, "acc", "amber"); } }
+        int CardW { get { return GadgetAssets.OptInt(Opts, "cw", 176, 136, 300); } }
+        int HistLimit { get { return GadgetAssets.OptInt(Opts, "hist", 24, 6, 50); } }
+        bool ShowImages { get { return GadgetAssets.Opt(Opts, "img", "1") != "0"; } }
 
         ThDef CurrentTheme()
         {
@@ -1229,6 +1607,7 @@ namespace NiHubNative
             Color acc = CurrentAccent();
             shell.Background = GadgetAssets.HexBrush(th.Bg);
             shell.BorderBrush = GadgetAssets.HexBrush(th.Border);
+            GadgetAssets.SetRoundClip(shell, 12);
             shell.Opacity = GadgetAssets.OpacityFactor(Opts, 240);
             topStripe.Background = new SolidColorBrush(acc);
             titleTxt.Foreground = GadgetAssets.HexBrush(th.Ink);
@@ -1246,10 +1625,10 @@ namespace NiHubNative
             list.Children.Clear();
             var th = CurrentTheme();
             Color acc = CurrentAccent();
-            ClipItem[] items = ClipboardHub.SnapshotItems();
-            countTxt.Text = Persian.Digits(items.Length);
+            var items = ClipboardHub.Snapshot(HistLimit, ShowImages);
+            countTxt.Text = Persian.Digits(items.Count);
 
-            if (items.Length == 0)
+            if (items.Count == 0)
             {
                 list.Children.Add(new TextBlock
                 {
@@ -1290,12 +1669,12 @@ namespace NiHubNative
 
                 if (captured.IsImage)
                 {
-                    var bmp = GadgetAssets.LoadPath(captured.ImagePath);
+                    var bmp = GadgetAssets.LoadFileSized(captured.ImagePath, 110);
                     var sp = new StackPanel();
                     if (bmp != null)
                     {
                         var img = new Image { Source = bmp, MaxHeight = 44, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left };
-                        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Linear);
                         sp.Children.Add(img);
                     }
                     sp.Children.Add(new TextBlock { Text = captured.Text ?? "تصویر", FontSize = 9.5, Foreground = GadgetAssets.HexBrush(th.Muted), FontFamily = Theme.Font });
@@ -1339,58 +1718,57 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sBg = GadgetAssets.SettingsSection("پوسته");
-            var wpBg = new WrapPanel();
-            Action rBg = null;
-            rBg = delegate
+            GadgetAssets.ShowSettings(Id, delegate
             {
-                wpBg.Children.Clear();
-                foreach (var t in Themes)
+                var root = new StackPanel();
+                var sBg = GadgetAssets.SettingsSection("پوسته (۱۰ تم)");
+                var wpBg = new WrapPanel();
+                Action rBg = null;
+                rBg = delegate
                 {
-                    var ct = t;
-                    wpBg.Children.Add(GadgetAssets.SettingsPill(ct.Name, BgKey == ct.Key, delegate { Opts["bg"] = ct.Key; ScheduleSave(); ApplySkin(); Render(); rBg(); }));
-                }
-            };
-            rBg();
-            sBg.Children.Add(wpBg);
-            root.Children.Add(sBg);
-
-            var sAcc = GadgetAssets.SettingsSection("رنگ لهجه");
-            var wpAcc = new WrapPanel();
-            Action rAcc = null;
-            rAcc = delegate
-            {
-                wpAcc.Children.Clear();
-                for (int i = 0; i < AccKeys.Length; i++)
-                {
-                    string k = AccKeys[i];
-                    bool sel = AccKey == k;
-                    var b = new Button
+                    wpBg.Children.Clear();
+                    foreach (var t in Themes)
                     {
-                        Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6),
-                        Background = GadgetAssets.HexBrush(AccHex[i]),
-                        BorderBrush = sel ? Brushes.White : GadgetAssets.HexBrush("#ffffff", 70),
-                        BorderThickness = new Thickness(sel ? 2.5 : 1), Cursor = Cursors.Hand
-                    };
-                    b.Click += delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); Render(); rAcc(); };
-                    wpAcc.Children.Add(b);
-                }
-            };
-            rAcc();
-            sAcc.Children.Add(wpAcc);
-            root.Children.Add(sAcc);
+                        var ct = t;
+                        wpBg.Children.Add(GadgetAssets.SettingsPill(ct.Name, BgKey == ct.Key, delegate { Opts["bg"] = ct.Key; ScheduleSave(); ApplySkin(); Render(); rBg(); }));
+                    }
+                };
+                rBg();
+                sBg.Children.Add(wpBg);
+                root.Children.Add(sBg);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 240, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(sl);
-            root.Children.Add(sOp);
+                var sAcc = GadgetAssets.SettingsSection("رنگ لهجه");
+                var wpAcc = new WrapPanel();
+                Action rAcc = null;
+                rAcc = delegate
+                {
+                    wpAcc.Children.Clear();
+                    for (int i = 0; i < AccKeys.Length; i++)
+                    {
+                        string k = AccKeys[i];
+                        wpAcc.Children.Add(GadgetAssets.SettingsSwatch(AccHex[i], AccKey == k, delegate { Opts["acc"] = k; ScheduleSave(); ApplySkin(); Render(); rAcc(); }));
+                    }
+                };
+                rAcc();
+                sAcc.Children.Add(wpAcc);
+                root.Children.Add(sAcc);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات NiClip", 330, 380, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                root.Children.Add(GadgetAssets.SettingsToggle("ثبت عکس‌های کلیپ‌بورد", ShowImages, on => { Opts["img"] = on ? "1" : "0"; ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("عرض ویجت (پیکسل)", 136, 300, CardW, 4,
+                    v => Persian.Digits((int)Math.Round(v)) + " px",
+                    v => { Opts["cw"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplyScale(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("سقف تاریخچه", 6, 50, HistLimit, 2,
+                    v => Persian.Digits((int)Math.Round(v)) + " مورد",
+                    v => { Opts["hist"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); Render(); }));
+
+                root.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 240, 60, 255), 5,
+                    v => Persian.Digits((int)Math.Round(v / 2.55)) + "٪",
+                    v => { Opts["opacity"] = ((int)Math.Round(v)).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+
+                return GadgetAssets.CreateSettingsWindow("تنظیمات NiClip", 350, 500, root);
+            });
         }
     }
 }

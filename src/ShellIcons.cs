@@ -100,12 +100,19 @@ namespace NiHubNative
                     foreach (int sizeKind in new int[] { SHIL_JUMBO, SHIL_EXTRALARGE })
                     {
                         Guid iid = IID_IImageList;
-                        IntPtr himl;
+                        IntPtr himl = IntPtr.Zero;
                         if (SHGetImageList(sizeKind, ref iid, out himl) == 0 && himl != IntPtr.Zero)
                         {
-                            IntPtr h = ImageList_GetIcon(himl, idxInfo.iIcon, 0);
-                            ImageSource src = FromHIcon(h);
-                            if (src != null) return src;
+                            try
+                            {
+                                IntPtr h = ImageList_GetIcon(himl, idxInfo.iIcon, 0);
+                                ImageSource src = FromHIcon(h);
+                                if (src != null) return src;
+                            }
+                            finally
+                            {
+                                try { Marshal.Release(himl); } catch { }
+                            }
                         }
                     }
                 }

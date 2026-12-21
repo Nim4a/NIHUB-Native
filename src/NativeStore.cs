@@ -25,8 +25,10 @@ namespace NiHubNative
         [DataMember] public int PageIndex;
         [DataMember] public Dictionary<string, WidgetPosition> Widgets = new Dictionary<string, WidgetPosition>();
         [DataMember] public bool ShowSeconds = false;
-        [DataMember] public bool DarkMode = true;
+        [DataMember] public bool DarkMode = false;
+        [DataMember] public string Language = "fa";
         [DataMember] public int NoteFontSize = 15;
+        [DataMember] public int WidgetFontScale = 100;
         [DataMember] public Dictionary<string, Dictionary<string,string>> Options = new Dictionary<string, Dictionary<string,string>>();
 
         public Dictionary<string,string> OptionsFor(string id)
@@ -49,7 +51,13 @@ namespace NiHubNative
                 if (Pages[i] == null) Pages[i] = "";
             PageIndex = Math.Max(0, Math.Min(PageIndex, Pages.Count - 1));
             if (Widgets == null) Widgets = new Dictionary<string, WidgetPosition>();
+            if (string.IsNullOrEmpty(Language) || (!Language.Equals("fa", StringComparison.OrdinalIgnoreCase) && !Language.Equals("en", StringComparison.OrdinalIgnoreCase)))
+                Language = "fa";
+            else
+                Language = Language.ToLowerInvariant();
             NoteFontSize = Math.Max(11, Math.Min(28, NoteFontSize));
+            if (WidgetFontScale == 0) WidgetFontScale = 100;
+            WidgetFontScale = Math.Max(75, Math.Min(160, WidgetFontScale));
             foreach (WidgetPosition p in Widgets.Values)
             {
                 if (p == null) continue;

@@ -1,4 +1,10 @@
-target/
+/target/
+/installer/stage/
+/installer/stage-portable/
+/installer/out/
 *.tmp
 *.bak
 *.log
+*.user
+*.suo
+.env

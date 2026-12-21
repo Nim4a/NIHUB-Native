@@ -55,6 +55,9 @@ namespace NiHubNative
         string FaceKey { get { return GadgetAssets.Opt(Opts, "face", "white"); } }
         string HandKey { get { return GadgetAssets.Opt(Opts, "hands", "cobalt"); } }
         string CaseKey { get { return GadgetAssets.Opt(Opts, "kase", "silver"); } }
+        string NumMode { get { return GadgetAssets.Opt(Opts, "num", "auto"); } }
+        string SecHex { get { return GadgetAssets.Opt(Opts, "sec_col", "#e04538"); } }
+        bool ShowNumerals { get { return GadgetAssets.Opt(Opts, "show_num", "1") != "0"; } }
         bool Sweep { get { return GadgetAssets.Opt(Opts, "sweep", "1") != "0"; } }
 
         public AnalogClockWidget(NativeStore store) : base(store) { }
@@ -68,7 +71,8 @@ namespace NiHubNative
             caseRing = new Ellipse
             {
                 Width = size - 4, Height = size - 4,
-                Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Opacity = 0.4, Color = Colors.Black }
+                Stroke = GadgetAssets.HexBrush("#000000", 80),
+                StrokeThickness = 1
             };
             Canvas.SetLeft(caseRing, 2); Canvas.SetTop(caseRing, 2);
             dialCanvas.Children.Add(caseRing);
@@ -131,7 +135,7 @@ namespace NiHubNative
 
             ApplySkin();
             UpdateHands();
-            tickTimer = WhileVisible(TimeSpan.FromMilliseconds(Sweep ? 50 : 250), UpdateHands);
+            tickTimer = WhileVisible(TimeSpan.FromMilliseconds(Sweep ? 100 : 1000), UpdateHands);
             return dialCanvas;
         }
 
@@ -142,8 +146,8 @@ namespace NiHubNative
             int ci = Math.Max(0, Array.IndexOf(CaseKeys, CaseKey));
             bool dk = FaceDark[fi];
 
-            if (CaseKey == "none") caseRing.Fill = Brushes.Transparent;
-            else caseRing.Fill = GadgetAssets.Grad(GadgetAssets.Hex(CaseTop[ci]), GadgetAssets.Hex(CaseBot[ci]), 135);
+            if (CaseKey == "none") { caseRing.Fill = Brushes.Transparent; caseRing.StrokeThickness = 0; }
+            else { caseRing.Fill = GadgetAssets.Grad(GadgetAssets.Hex(CaseTop[ci]), GadgetAssets.Hex(CaseBot[ci]), 135); caseRing.StrokeThickness = 1; }
 
             faceDisc.Fill = GadgetAssets.Grad(GadgetAssets.Hex(FaceTop[fi]), GadgetAssets.Hex(FaceBot[fi]), 150);
             faceDisc.Stroke = dk ? GadgetAssets.HexBrush("#ffffff", 28) : GadgetAssets.HexBrush("#0f172a", 28);
@@ -153,16 +157,22 @@ namespace NiHubNative
             hourHand.Fill = handBrush;
             minuteHand.Fill = handBrush;
             centerPin.Fill = handBrush;
+            secondHand.Stroke = GadgetAssets.HexBrush(SecHex);
 
             var majorBrush = dk ? GadgetAssets.HexBrush("#e2e8f0") : GadgetAssets.HexBrush("#334155");
             var minorBrush = dk ? GadgetAssets.HexBrush("#64748b") : GadgetAssets.HexBrush("#94a3b8");
             for (int i = 0; i < ticks.Count; i++) ticks[i].Stroke = (i % 5 == 0) ? majorBrush : minorBrush;
 
-            var numBrush = dk ? GadgetAssets.HexBrush("#f1f5f9") : GadgetAssets.HexBrush("#1e293b");
-            foreach (var tb in numerals) tb.Foreground = numBrush;
+            Brush numBrush;
+            if (NumMode == "hands") numBrush = handBrush;
+            else if (NumMode == "gold") numBrush = GadgetAssets.HexBrush("#d4af37");
+            else if (NumMode == "crimson") numBrush = GadgetAssets.HexBrush("#dc2626");
+            else numBrush = dk ? GadgetAssets.HexBrush("#f1f5f9") : GadgetAssets.HexBrush("#1e293b");
+            Visibility numVis = ShowNumerals ? Visibility.Visible : Visibility.Collapsed;
+            foreach (var tb in numerals) { tb.Foreground = numBrush; tb.Visibility = numVis; }
 
             dialCanvas.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
-            if (tickTimer != null) tickTimer.Interval = TimeSpan.FromMilliseconds(Sweep ? 50 : 250);
+            if (tickTimer != null) tickTimer.Interval = TimeSpan.FromMilliseconds(Sweep ? 100 : 1000);
         }
 
         void UpdateHands()
@@ -178,79 +188,110 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات ساعت آنالوگ", 340, 520, delegate(StackPanel root, Action rebuild)
+            {
+                var sF = GadgetAssets.SettingsSection("صفحه ساعت");
+                var wpF = new WrapPanel();
+                for (int i = 0; i < FaceKeys.Length; i++) { string k = FaceKeys[i]; wpF.Children.Add(GadgetAssets.SettingsPill(FaceNames[i], FaceKey == k, delegate { Opts["face"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sF.Children.Add(wpF); root.Children.Add(sF);
 
-            var sF = GadgetAssets.SettingsSection("صفحه ساعت");
-            var wpF = new WrapPanel();
-            Action rF = null;
-            rF = delegate { wpF.Children.Clear(); for (int i = 0; i < FaceKeys.Length; i++) { string k = FaceKeys[i]; wpF.Children.Add(GadgetAssets.SettingsPill(FaceNames[i], FaceKey == k, delegate { Opts["face"] = k; ScheduleSave(); ApplySkin(); rF(); })); } };
-            rF(); sF.Children.Add(wpF); root.Children.Add(sF);
+                var sH = GadgetAssets.SettingsSection("رنگ عقربه‌ها");
+                var wpH = new WrapPanel();
+                for (int i = 0; i < HandKeys.Length; i++) { string k = HandKeys[i]; wpH.Children.Add(GadgetAssets.SettingsPill(HandNames[i], HandKey == k, delegate { Opts["hands"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sH.Children.Add(wpH); root.Children.Add(sH);
 
-            var sH = GadgetAssets.SettingsSection("رنگ عقربه‌ها");
-            var wpH = new WrapPanel();
-            Action rH = null;
-            rH = delegate { wpH.Children.Clear(); for (int i = 0; i < HandKeys.Length; i++) { string k = HandKeys[i]; wpH.Children.Add(GadgetAssets.SettingsPill(HandNames[i], HandKey == k, delegate { Opts["hands"] = k; ScheduleSave(); ApplySkin(); rH(); })); } };
-            rH(); sH.Children.Add(wpH); root.Children.Add(sH);
+                var sSec = GadgetAssets.SettingsSection("رنگ عقربه ثانیه");
+                var wpS = new WrapPanel();
+                foreach (string hex in new[] { "#e04538", "#0ea5e9", "#10b981", "#f59e0b", "#a855f7", "#1e293b" })
+                {
+                    string hx = hex;
+                    wpS.Children.Add(GadgetAssets.SettingsSwatch(hx, SecHex == hx, delegate { Opts["sec_col"] = hx; ScheduleSave(); ApplySkin(); rebuild(); }));
+                }
+                sSec.Children.Add(wpS); root.Children.Add(sSec);
 
-            var sC = GadgetAssets.SettingsSection("قاب دور ساعت");
-            var wpC = new WrapPanel();
-            Action rC = null;
-            rC = delegate { wpC.Children.Clear(); for (int i = 0; i < CaseKeys.Length; i++) { string k = CaseKeys[i]; wpC.Children.Add(GadgetAssets.SettingsPill(CaseNames[i], CaseKey == k, delegate { Opts["kase"] = k; ScheduleSave(); ApplySkin(); rC(); })); } };
-            rC(); sC.Children.Add(wpC); root.Children.Add(sC);
+                var sN = GadgetAssets.SettingsSection("اعداد صفحه");
+                var wpN = new WrapPanel();
+                string[] nks = { "auto", "hands", "gold", "crimson" };
+                string[] nns = { "هماهنگ با صفحه", "هم‌رنگ عقربه", "طلایی", "قرمز" };
+                for (int i = 0; i < nks.Length; i++) { string k = nks[i]; wpN.Children.Add(GadgetAssets.SettingsPill(nns[i], NumMode == k, delegate { Opts["num"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sN.Children.Add(wpN);
+                sN.Children.Add(GadgetAssets.SettingsToggle("نمایش اعداد ۱ تا ۱۲", ShowNumerals, delegate(bool v) { Opts["show_num"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sN);
 
-            var cbSw = new CheckBox { Content = "حرکت نرم ثانیه‌شمار (Sweep)", IsChecked = Sweep, Foreground = Brushes.White, Margin = new Thickness(0, 4, 0, 8) };
-            cbSw.Click += delegate { Opts["sweep"] = cbSw.IsChecked == true ? "1" : "0"; ScheduleSave(); ApplySkin(); };
-            root.Children.Add(cbSw);
+                var sC = GadgetAssets.SettingsSection("قاب دور ساعت");
+                var wpC = new WrapPanel();
+                for (int i = 0; i < CaseKeys.Length; i++) { string k = CaseKeys[i]; wpC.Children.Add(GadgetAssets.SettingsPill(CaseNames[i], CaseKey == k, delegate { Opts["kase"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sC.Children.Add(wpC); root.Children.Add(sC);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(sl); root.Children.Add(sOp);
-
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات ساعت آنالوگ", 330, 430, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sOpt = GadgetAssets.SettingsSection("حرکت و شفافیت");
+                sOpt.Children.Add(GadgetAssets.SettingsToggle("حرکت نرم ثانیه‌شمار (Sweep)", Sweep, delegate(bool v) { Opts["sweep"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sOpt);
+            });
         }
     }
 
     /// <summary>
-    /// Exact native recreation of FlipClock.gadget (236x151):
-    /// Physical split-flap desk clock with 8 body finishes, 8 panel tints, 4 flap faces,
-    /// REAL bundled `img/logo.png` (NIM4A logo!), bottom metallic clip, hour/min/sec flaps + AM/PM badge!
+    /// Exact 1:1 native recreation of FlipClock.gadget (236x151):
+    /// Braun/Mocur desk flip clock with top 3 ivory hardware buttons, right ribbed rotary knob, bottom dark foot,
+    /// warm cream/bone shell + top-left img/logo.png, 3-layer metallic chrome bezel, recessed olive-sage panel,
+    /// left AM/PM illuminated amber lamp pills, 4 individual ivory split-flap cards with crisp 7-segment vector digits
+    /// and live flap animation, plus bottom-right `mocur` brand & optional seconds.
     /// </summary>
     public sealed class FlipClockWidget : UtilityWidget
     {
-        sealed class Palette { public string Key, Name, BgTop, BgBot, Rim, Ink; public Palette(string k, string n, string t, string b, string r, string i) { Key = k; Name = n; BgTop = t; BgBot = b; Rim = r; Ink = i; } }
+        sealed class Palette
+        {
+            public string Key, Name, BgTop, BgBot, Rim, Ink;
+            public Palette(string k, string n, string t, string b, string r, string i)
+            { Key = k; Name = n; BgTop = t; BgBot = b; Rim = r; Ink = i; }
+        }
 
         static readonly Palette[] Bodies = {
-            new Palette("bone", "استخوانی", "#f5f1e6", "#ded6c5", "#b7ad9a", "#26231e"),
-            new Palette("olive", "زیتونی", "#66745d", "#4b5743", "#36402f", "#f4f6f0"),
-            new Palette("espresso", "اسپرسو", "#46372d", "#2c221b", "#1c1510", "#f6ede4"),
-            new Palette("slate", "سربی", "#3d4656", "#272e3a", "#191e27", "#eff4fa"),
-            new Palette("graphite", "گرافیتی", "#2b2d32", "#1a1c20", "#111216", "#f3f4f6"),
-            new Palette("sand", "شنی", "#e6d8be", "#cbb998", "#a99674", "#2b2419"),
-            new Palette("navy", "سرمه‌ای", "#1f2e48", "#131d30", "#0b1220", "#eef4ff"),
-            new Palette("rust", "آجری", "#8f4736", "#6a3124", "#4b2016", "#fdf2ee")
+            new Palette("bone", "کرم استخوانی", "#F7F2E7", "#DED3BD", "#B7A98E", "#5A5243"),
+            new Palette("cream", "کرم کلاسیک", "#F7F2E7", "#DED3BD", "#B7A98E", "#5A5243"),
+            new Palette("olive", "زیتونی", "#A6B39B", "#859479", "#69775E", "#263020"),
+            new Palette("espresso", "اسپرسو", "#46372D", "#2C221B", "#1C1510", "#F6EDE4"),
+            new Palette("slate", "سربی", "#3D4656", "#272E3A", "#191E27", "#EFF4FA"),
+            new Palette("graphite", "گرافیتی", "#4B5058", "#26282E", "#5E646F", "#E2E8F0"),
+            new Palette("sand", "شنی", "#E6D8BE", "#CBB998", "#A99674", "#2B2419"),
+            new Palette("navy", "سرمه‌ای", "#1F2E48", "#131D30", "#0B1220", "#EEF4FF"),
+            new Palette("rust", "آجری", "#CA886E", "#985841", "#7D4430", "#FFF3EE")
         };
 
         static readonly Palette[] Panels = {
-            new Palette("olive", "زیتونی", "#54614c", "#424d3b", "#2f3829", "#eef3e8"),
-            new Palette("bone", "استخوانی", "#ede7da", "#dcd4c3", "#bdb4a1", "#23201b"),
-            new Palette("obsidian", "مشکی", "#1e2025", "#14161a", "#0b0c0f", "#f2f4f8"),
-            new Palette("charcoal", "زغالی", "#2e3138", "#202329", "#15171c", "#f1f3f5"),
-            new Palette("walnut", "گردویی", "#523c2c", "#3b2a1e", "#271b12", "#f6eee6"),
-            new Palette("navy", "سرمه‌ای", "#1b273d", "#121b2b", "#0a101c", "#edf3fc"),
-            new Palette("moss", "خزه‌ای", "#2f4032", "#223025", "#162118", "#eaf4ec"),
-            new Palette("cream", "کرم", "#f6f0e2", "#e7decb", "#cabfa8", "#26211a")
+            new Palette("olive", "زیتونی مریم‌گلی", "#A6B39B", "#8D9D81", "#6D7B63", "#23291E"),
+            new Palette("sage", "سبز مریم‌گلی", "#A6B39B", "#8D9D81", "#6D7B63", "#23291E"),
+            new Palette("bone", "استخوانی", "#EDE7DA", "#DCD4C3", "#BDB4A1", "#23201B"),
+            new Palette("obsidian", "مشکی", "#1E2025", "#14161A", "#0B0C0F", "#F2F4F8"),
+            new Palette("charcoal", "زغالی", "#30343B", "#1F2227", "#474D57", "#D8DCE2"),
+            new Palette("walnut", "گردویی", "#523C2C", "#3B2A1E", "#271B12", "#F6EEE6"),
+            new Palette("navy", "سرمه‌ای", "#22344D", "#152133", "#364C6D", "#D6E4F5"),
+            new Palette("moss", "خزه‌ای", "#2F4032", "#223025", "#162118", "#EAF4EC"),
+            new Palette("cream", "کرم", "#F6F0E2", "#E7DECB", "#CABFA8", "#26211A")
         };
 
         static readonly Palette[] Flaps = {
-            new Palette("dark", "تیره", "#262930", "#1b1e24", "#0e1014", "#f8fafc"),
-            new Palette("ink", "جوهری", "#14161b", "#0c0e12", "#050608", "#f1f5f9"),
-            new Palette("cream", "کرم", "#f8f4ea", "#e8e0cf", "#c9bfa8", "#1f1d19"),
-            new Palette("olive", "زیتونی", "#333d2e", "#262e22", "#171d14", "#f1f5ec")
+            new Palette("ivory", "عاجی کلاسیک", "#F6F0DD", "#ECE3CA", "#C9BFA4", "#23231F"),
+            new Palette("cream", "کرم", "#F8F4EA", "#E8E0CF", "#C9BFA8", "#1F1D19"),
+            new Palette("dark", "تیره", "#262930", "#17191E", "#3B404B", "#F3F4F6"),
+            new Palette("ink", "جوهری", "#14161B", "#0C0E12", "#050608", "#F1F5F9"),
+            new Palette("olive", "زیتونی", "#333D2E", "#262E22", "#171D14", "#F1F5EC")
         };
+
+        // Exact 7-segment bitmask (a=top, b=top-right, c=bot-right, d=bot, e=bot-left, f=top-left, g=mid)
+        static readonly int[] SegMask = {
+            0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+        };
+
+        sealed class FlapSlot
+        {
+            public Border Shell, TopHalf, BotHalf;
+            public Canvas DigitCanvas;
+            public Rectangle[] Segs = new Rectangle[7];
+            public ScaleTransform FlipScale;
+            public int CurrentDigit = -1;
+        }
 
         public override string Id { get { return "flipclock"; } }
         public override string Title { get { return "Flip Clock"; } }
@@ -260,151 +301,280 @@ namespace NiHubNative
         protected override Size BaseSize { get { return new Size(236, 151); } }
         protected override int DefaultRow { get { return 5; } }
 
-        Grid rootGrid;
-        Border bodyFrame, panelBox, hourCard, minCard, secCard, clipFoot;
-        TextBlock hourTxt, minTxt, secTxt, ampmTxt, brandTxt;
+        Canvas rootCanvas;
+        Border bodyFrame, chromeOuter, chromeMid, panelBox, btn1, btn2, btnWide, knobBody, clipFoot;
+        Border amPill, pmPill;
+        Ellipse amLamp, pmLamp, colonDot1, colonDot2;
+        TextBlock amTxt, pmTxt, brandTxt, secTxt;
         Image logoImg;
+        readonly FlapSlot[] digitSlots = new FlapSlot[4];
         Window settingsWin;
+        int lastFlipSec = -1;
+        readonly int[] lastDigits = { -1, -1, -1, -1 };
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string BodyKey { get { return GadgetAssets.Opt(Opts, "body", "bone"); } }
         string PanelKey { get { return GadgetAssets.Opt(Opts, "panel", "olive"); } }
-        string FlapKey { get { return GadgetAssets.Opt(Opts, "flapFace", "dark"); } }
-        bool Mode24 { get { return GadgetAssets.Opt(Opts, "h24", "1") != "0"; } }
-        bool ShowSec { get { return GadgetAssets.Opt(Opts, "sec", "1") != "0"; } }
+        string FlapKey
+        {
+            get
+            {
+                string raw = GadgetAssets.Opt(Opts, "flapFace", "ivory");
+                int dummy;
+                if (int.TryParse(raw, out dummy)) return "ivory";
+                return raw;
+            }
+        }
+        bool Mode24 { get { return GadgetAssets.Opt(Opts, "h24", "0") == "1"; } }
+        bool ShowSec { get { return GadgetAssets.Opt(Opts, "secs", GadgetAssets.Opt(Opts, "sec", "1")) != "0"; } }
         bool ShowLogo { get { return GadgetAssets.Opt(Opts, "logo", "1") != "0"; } }
-        int RadVal { get { return GadgetAssets.OptInt(Opts, "radius", 16, 4, 24); } }
+        bool ShowBrand { get { return GadgetAssets.Opt(Opts, "brand", "1") != "0"; } }
+        bool ShowLamp { get { return GadgetAssets.Opt(Opts, "lamp", "1") != "0"; } }
+        int RadVal { get { return GadgetAssets.OptInt(Opts, "radius", 22, 6, 26); } }
 
-        Palette Find(Palette[] list, string k) { foreach (var p in list) if (p.Key == k) return p; return list[0]; }
+        Palette Find(Palette[] list, string k)
+        {
+            foreach (var p in list) if (String.Equals(p.Key, k, StringComparison.OrdinalIgnoreCase)) return p;
+            return list[0];
+        }
 
         public FlipClockWidget(NativeStore store) : base(store) { }
 
         protected override UIElement BuildContent()
         {
-            rootGrid = new Grid { Width = 236, Height = 151, FlowDirection = FlowDirection.LeftToRight };
+            rootCanvas = new Canvas { Width = 236, Height = 151, FlowDirection = FlowDirection.LeftToRight, Background = Brushes.Transparent };
 
+            // 1. Bottom dark desk stand foot (exact FlipClock.gadget .foot)
             clipFoot = new Border
             {
-                Width = 54, Height = 8,
-                CornerRadius = new CornerRadius(0, 0, 5, 5),
-                VerticalAlignment = VerticalAlignment.Bottom,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Background = GadgetAssets.Grad(GadgetAssets.Hex("#cfd6e0"), GadgetAssets.Hex("#7a8494"), 90)
+                Width = 176, Height = 10,
+                CornerRadius = new CornerRadius(0, 0, 6, 6),
+                Background = GadgetAssets.Grad(GadgetAssets.Hex("#36383B"), GadgetAssets.Hex("#1A1B1D"), 90),
+                BorderBrush = GadgetAssets.HexBrush("#0F1012"),
+                BorderThickness = new Thickness(0, 0, 0, 1)
             };
-            rootGrid.Children.Add(clipFoot);
+            Canvas.SetLeft(clipFoot, 26); Canvas.SetTop(clipFoot, 139);
+            rootCanvas.Children.Add(clipFoot);
 
+            // 2. Top 3 hardware push-buttons protruding above shell (exact btn1, btn2, btn-wide)
+            btn1 = new Border { Width = 22, Height = 10, CornerRadius = new CornerRadius(4, 4, 1, 1), BorderThickness = new Thickness(1, 1, 1, 0) };
+            Canvas.SetLeft(btn1, 28); Canvas.SetTop(btn1, 1);
+            rootCanvas.Children.Add(btn1);
+
+            btn2 = new Border { Width = 22, Height = 10, CornerRadius = new CornerRadius(4, 4, 1, 1), BorderThickness = new Thickness(1, 1, 1, 0) };
+            Canvas.SetLeft(btn2, 56); Canvas.SetTop(btn2, 1);
+            rootCanvas.Children.Add(btn2);
+
+            btnWide = new Border { Width = 68, Height = 10, CornerRadius = new CornerRadius(4, 4, 1, 1), BorderThickness = new Thickness(1, 1, 1, 0) };
+            Canvas.SetLeft(btnWide, 134); Canvas.SetTop(btnWide, 1);
+            rootCanvas.Children.Add(btnWide);
+
+            // 3. Right-side ribbed rotary setting knob (exact FlipClock.gadget .knob)
+            var knobPanel = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 3, 0, 3) };
+            for (int r = 0; r < 7; r++)
+                knobPanel.Children.Add(new Border { Height = 2, Margin = new Thickness(1, 1.5, 1, 1.5), Background = GadgetAssets.HexBrush(r % 2 == 0 ? "#52565E" : "#1B1D20"), CornerRadius = new CornerRadius(1) });
+            knobBody = new Border
+            {
+                Width = 10, Height = 42,
+                CornerRadius = new CornerRadius(0, 4, 4, 0),
+                Background = GadgetAssets.Grad(GadgetAssets.Hex("#3E4148"), GadgetAssets.Hex("#1E2024"), 90),
+                BorderBrush = GadgetAssets.HexBrush("#16181B"),
+                BorderThickness = new Thickness(0, 1, 1, 1),
+                Child = knobPanel
+            };
+            Canvas.SetLeft(knobBody, 224); Canvas.SetTop(knobBody, 53);
+            rootCanvas.Children.Add(knobBody);
+
+            // 4. Main rounded Braun/Mocur body shell
             bodyFrame = new Border
             {
-                Margin = new Thickness(4, 3, 4, 8),
+                Width = 224, Height = 136,
                 CornerRadius = new CornerRadius(RadVal),
-                BorderThickness = new Thickness(1.5),
-                Padding = new Thickness(7),
-                Effect = new DropShadowEffect { BlurRadius = 12, ShadowDepth = 4, Opacity = 0.35, Color = Colors.Black }
+                BorderThickness = new Thickness(1.2),
+                ClipToBounds = true
             };
+            var shellCanvas = new Canvas { Width = 224, Height = 136 };
 
-            var bodyStack = new DockPanel { LastChildFill = true };
+            // Top specular bevel highlight
+            var topBevel = new Border
+            {
+                Width = 222, Height = 18,
+                CornerRadius = new CornerRadius(RadVal, RadVal, 0, 0),
+                Background = new LinearGradientBrush(Color.FromArgb(115, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90),
+                IsHitTestVisible = false
+            };
+            Canvas.SetLeft(topBevel, 0); Canvas.SetTop(topBevel, 0);
+            shellCanvas.Children.Add(topBevel);
 
-            // Bottom brand / real NIM4A logo row
-            var footRow = new Grid { Height = 20, Margin = new Thickness(2, 4, 2, 0) };
+            // Top-left authentic logo.png (exact FlipClock.gadget position!)
             logoImg = new Image
             {
                 Source = GadgetAssets.Load("FlipClock.gadget", "img/logo.png"),
-                Height = 14, Stretch = Stretch.Uniform,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                Height = 13,
+                Stretch = Stretch.Uniform,
+                IsHitTestVisible = false
             };
             RenderOptions.SetBitmapScalingMode(logoImg, BitmapScalingMode.HighQuality);
-            brandTxt = new TextBlock
-            {
-                Text = GadgetAssets.Opt(Opts, "brand", "NIM4A"),
-                FontFamily = new FontFamily("Segoe UI"),
-                FontSize = 9.5, FontWeight = FontWeights.Bold,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-                Visibility = Visibility.Collapsed
-            };
-            footRow.Children.Add(logoImg);
-            footRow.Children.Add(brandTxt);
-            DockPanel.SetDock(footRow, Dock.Bottom);
-            bodyStack.Children.Add(footRow);
+            Canvas.SetLeft(logoImg, 17); Canvas.SetTop(logoImg, 9);
+            shellCanvas.Children.Add(logoImg);
 
+            // 5. 3-layer metallic chrome bezel framing the recessed olive-sage face
+            chromeOuter = new Border
+            {
+                Width = 202, Height = 98,
+                CornerRadius = new CornerRadius(14),
+                Background = GadgetAssets.Grad(GadgetAssets.Hex("#787E84"), GadgetAssets.Hex("#E3E7EA"), 155),
+                Padding = new Thickness(1.6)
+            };
+            chromeMid = new Border
+            {
+                CornerRadius = new CornerRadius(12.5),
+                Background = GadgetAssets.Grad(GadgetAssets.Hex("#DCE0E4"), GadgetAssets.Hex("#9EA4AB"), 135),
+                Padding = new Thickness(2.8)
+            };
             panelBox = new Border
             {
                 CornerRadius = new CornerRadius(10),
+                BorderBrush = GadgetAssets.HexBrush("#464D43", 160),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 8, 8, 8)
+                ClipToBounds = true
             };
 
-            var flapsRow = new Grid();
-            flapsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            flapsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
-            flapsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            flapsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            flapsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var faceCanvas = new Canvas { Width = 191, Height = 87 };
 
-            hourCard = MakeFlapCard(52, out hourTxt, out ampmTxt);
-            Grid.SetColumn(hourCard, 0);
-            flapsRow.Children.Add(hourCard);
+            // Left AM/PM indicator pills + glowing warm amber lamp dots
+            amPill = new Border { Width = 22, Height = 17, CornerRadius = new CornerRadius(4), Background = GadgetAssets.HexBrush("#000000", 28), Padding = new Thickness(2, 1, 2, 1) };
+            var amRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            amLamp = new Ellipse { Width = 4.5, Height = 4.5, Margin = new Thickness(0, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
+            amTxt = new TextBlock { Text = "AM", FontFamily = new FontFamily("Segoe UI"), FontSize = 6.8, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+            amRow.Children.Add(amLamp); amRow.Children.Add(amTxt);
+            amPill.Child = amRow;
+            Canvas.SetLeft(amPill, 6); Canvas.SetTop(amPill, 18);
+            faceCanvas.Children.Add(amPill);
 
-            TextBlock minIgnore, secIgnore;
-            minCard = MakeFlapCard(52, out minTxt, out minIgnore);
-            Grid.SetColumn(minCard, 2);
-            flapsRow.Children.Add(minCard);
+            pmPill = new Border { Width = 22, Height = 17, CornerRadius = new CornerRadius(4), Background = GadgetAssets.HexBrush("#000000", 28), Padding = new Thickness(2, 1, 2, 1) };
+            var pmRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            pmLamp = new Ellipse { Width = 4.5, Height = 4.5, Margin = new Thickness(0, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
+            pmTxt = new TextBlock { Text = "PM", FontFamily = new FontFamily("Segoe UI"), FontSize = 6.8, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+            pmRow.Children.Add(pmLamp); pmRow.Children.Add(pmTxt);
+            pmPill.Child = pmRow;
+            Canvas.SetLeft(pmPill, 6); Canvas.SetTop(pmPill, 40);
+            faceCanvas.Children.Add(pmPill);
 
-            secCard = MakeFlapCard(24, out secTxt, out secIgnore);
-            secCard.Width = 42;
-            secCard.Height = 46;
-            secCard.VerticalAlignment = VerticalAlignment.Bottom;
-            Grid.SetColumn(secCard, 4);
-            flapsRow.Children.Add(secCard);
+            // 4 individual split-flap digit cards (H1, H2, :, M1, M2)
+            double[] slotXs = { 34, 70, 114, 150 };
+            for (int i = 0; i < 4; i++)
+            {
+                var fl = CreateFlapSlot();
+                digitSlots[i] = fl;
+                Canvas.SetLeft(fl.Shell, slotXs[i]);
+                Canvas.SetTop(fl.Shell, 11);
+                faceCanvas.Children.Add(fl.Shell);
+            }
 
-            panelBox.Child = flapsRow;
-            bodyStack.Children.Add(panelBox);
-            bodyFrame.Child = bodyStack;
-            rootGrid.Children.Add(bodyFrame);
+            // Colon dots between H2 and M1
+            colonDot1 = new Ellipse { Width = 4.2, Height = 4.2 };
+            colonDot2 = new Ellipse { Width = 4.2, Height = 4.2 };
+            Canvas.SetLeft(colonDot1, 106); Canvas.SetTop(colonDot1, 31);
+            Canvas.SetLeft(colonDot2, 106); Canvas.SetTop(colonDot2, 46);
+            faceCanvas.Children.Add(colonDot1);
+            faceCanvas.Children.Add(colonDot2);
+
+            // Bottom subtle seconds + italic `mocur` brand inside panel
+            secTxt = new TextBlock
+            {
+                Text = ":00",
+                FontFamily = new FontFamily("Consolas, Segoe UI"),
+                FontSize = 9.2,
+                FontWeight = FontWeights.SemiBold,
+                Opacity = 0.78
+            };
+            Canvas.SetLeft(secTxt, 35); Canvas.SetTop(secTxt, 71);
+            faceCanvas.Children.Add(secTxt);
+
+            brandTxt = new TextBlock
+            {
+                Text = "mocur",
+                FontFamily = new FontFamily("Georgia, Segoe UI"),
+                FontStyle = FontStyles.Italic,
+                FontSize = 9.5,
+                FontWeight = FontWeights.SemiBold,
+                Opacity = 0.72
+            };
+            Canvas.SetLeft(brandTxt, 146); Canvas.SetTop(brandTxt, 70);
+            faceCanvas.Children.Add(brandTxt);
+
+            panelBox.Child = faceCanvas;
+            chromeMid.Child = panelBox;
+            chromeOuter.Child = chromeMid;
+            Canvas.SetLeft(chromeOuter, 11); Canvas.SetTop(chromeOuter, 27);
+            shellCanvas.Children.Add(chromeOuter);
+
+            bodyFrame.Child = shellCanvas;
+            Canvas.SetLeft(bodyFrame, 4); Canvas.SetTop(bodyFrame, 7);
+            rootCanvas.Children.Add(bodyFrame);
 
             ApplySkin();
             UpdateClock();
-            WhileVisible(TimeSpan.FromMilliseconds(250), UpdateClock);
-            return rootGrid;
+            WhileVisible(TimeSpan.FromMilliseconds(500), UpdateClock);
+            return rootCanvas;
         }
 
-        static Border MakeFlapCard(double fontSize, out TextBlock bigTxt, out TextBlock badge)
+        static FlapSlot CreateFlapSlot()
         {
-            var g = new Grid();
-            bigTxt = new TextBlock
+            var fl = new FlapSlot();
+            const double W = 32, H = 56;
+            fl.Shell = new Border
             {
-                Text = "00",
-                FontFamily = new FontFamily("Segoe UI, Impact"),
-                FontSize = fontSize,
-                FontWeight = FontWeights.Bold,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            g.Children.Add(bigTxt);
-
-            // Split-flap mechanical center hinge + side notches
-            g.Children.Add(new Border { Height = 2, VerticalAlignment = VerticalAlignment.Center, Background = GadgetAssets.HexBrush("#000000", 140), IsHitTestVisible = false });
-            g.Children.Add(new Border { Width = 3.5, Height = 8, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Background = GadgetAssets.HexBrush("#7a8290"), CornerRadius = new CornerRadius(1), IsHitTestVisible = false });
-            g.Children.Add(new Border { Width = 3.5, Height = 8, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Background = GadgetAssets.HexBrush("#7a8290"), CornerRadius = new CornerRadius(1), IsHitTestVisible = false });
-
-            badge = new TextBlock
-            {
-                Text = "",
-                FontFamily = new FontFamily("Segoe UI"),
-                FontSize = 8.5, FontWeight = FontWeights.Bold,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(5, 3, 0, 0)
-            };
-            g.Children.Add(badge);
-
-            return new Border
-            {
-                CornerRadius = new CornerRadius(7),
+                Width = W, Height = H,
+                CornerRadius = new CornerRadius(5),
                 BorderThickness = new Thickness(1),
-                ClipToBounds = true,
-                Effect = new DropShadowEffect { BlurRadius = 5, ShadowDepth = 2, Opacity = 0.35, Color = Colors.Black },
-                Child = g
+                ClipToBounds = true
             };
+            var g = new Grid { Width = W - 2, Height = H - 2 };
+            var stack = new Grid();
+            stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            fl.TopHalf = new Border { CornerRadius = new CornerRadius(4, 4, 0, 0) };
+            fl.BotHalf = new Border { CornerRadius = new CornerRadius(0, 0, 4, 4) };
+            Grid.SetRow(fl.TopHalf, 0);
+            Grid.SetRow(fl.BotHalf, 1);
+            stack.Children.Add(fl.TopHalf);
+            stack.Children.Add(fl.BotHalf);
+            g.Children.Add(stack);
+
+            // 7-segment rounded-bar vector geometry (authentic Braun/FlipClock.gadget style!)
+            fl.DigitCanvas = new Canvas { Width = 30, Height = 54, IsHitTestVisible = false };
+            double[,] geom = {
+                { 6.5,  5.5, 17.0, 4.2 }, // a
+                { 21.8, 8.2,  4.2, 16.2 }, // b
+                { 21.8, 29.6, 4.2, 16.2 }, // c
+                { 6.5,  44.3, 17.0, 4.2 }, // d
+                { 4.0,  29.6, 4.2, 16.2 }, // e
+                { 4.0,  8.2,  4.2, 16.2 }, // f
+                { 6.5,  24.9, 17.0, 4.2 }  // g
+            };
+            for (int s = 0; s < 7; s++)
+            {
+                var r = new Rectangle { Width = geom[s, 2], Height = geom[s, 3], RadiusX = 1.9, RadiusY = 1.9 };
+                Canvas.SetLeft(r, geom[s, 0]);
+                Canvas.SetTop(r, geom[s, 1]);
+                fl.DigitCanvas.Children.Add(r);
+                fl.Segs[s] = r;
+            }
+            fl.FlipScale = new ScaleTransform(1, 1);
+            fl.DigitCanvas.RenderTransformOrigin = new Point(0.5, 0.5);
+            fl.DigitCanvas.RenderTransform = fl.FlipScale;
+            g.Children.Add(fl.DigitCanvas);
+
+            // Crisp horizontal split-flap mechanical seam + metallic side notches
+            g.Children.Add(new Border { Height = 1.3, VerticalAlignment = VerticalAlignment.Center, Background = GadgetAssets.HexBrush("#1A1A17", 110), IsHitTestVisible = false });
+            g.Children.Add(new Border { Width = 2.5, Height = 5, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Background = GadgetAssets.HexBrush("#75736B"), CornerRadius = new CornerRadius(0, 1, 1, 0), IsHitTestVisible = false });
+            g.Children.Add(new Border { Width = 2.5, Height = 5, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Background = GadgetAssets.HexBrush("#75736B"), CornerRadius = new CornerRadius(1, 0, 0, 1), IsHitTestVisible = false });
+
+            fl.Shell.Child = g;
+            return fl;
         }
 
         void ApplySkin()
@@ -413,38 +583,80 @@ namespace NiHubNative
             var p = Find(Panels, PanelKey);
             var f = Find(Flaps, FlapKey);
 
-            bodyFrame.CornerRadius = new CornerRadius(RadVal);
-            bodyFrame.Background = GadgetAssets.Grad(GadgetAssets.Hex(b.BgTop), GadgetAssets.Hex(b.BgBot), 165);
+            int rad = RadVal;
+            bodyFrame.CornerRadius = new CornerRadius(rad);
+            GadgetAssets.SetRoundClip(bodyFrame, rad);
+            bodyFrame.Background = GadgetAssets.Grad(GadgetAssets.Hex(b.BgTop), GadgetAssets.Hex(b.BgBot), 168);
             bodyFrame.BorderBrush = GadgetAssets.HexBrush(b.Rim);
-            rootGrid.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+
+            Brush btnFill = GadgetAssets.Grad(GadgetAssets.Hex(b.BgTop), GadgetAssets.Hex(b.BgBot), 90);
+            Brush btnBorder = GadgetAssets.HexBrush(b.Rim);
+            btn1.Background = btnFill; btn1.BorderBrush = btnBorder;
+            btn2.Background = btnFill; btn2.BorderBrush = btnBorder;
+            btnWide.Background = btnFill; btnWide.BorderBrush = btnBorder;
 
             panelBox.Background = GadgetAssets.Grad(GadgetAssets.Hex(p.BgTop), GadgetAssets.Hex(p.BgBot), 165);
-            panelBox.BorderBrush = GadgetAssets.HexBrush(p.Rim);
+            Brush panelInk = GadgetAssets.HexBrush(p.Ink);
+            colonDot1.Fill = panelInk;
+            colonDot2.Fill = panelInk;
+            secTxt.Foreground = panelInk;
+            brandTxt.Foreground = panelInk;
+            amTxt.Foreground = panelInk;
+            pmTxt.Foreground = panelInk;
 
-            var flapBg = GadgetAssets.Grad(GadgetAssets.Hex(f.BgTop), GadgetAssets.Hex(f.BgBot), 180);
-            var flapBd = GadgetAssets.HexBrush(f.Rim);
-            var flapInk = GadgetAssets.HexBrush(f.Ink);
-            foreach (var c in new[] { hourCard, minCard, secCard }) { c.Background = flapBg; c.BorderBrush = flapBd; }
-            hourTxt.Foreground = flapInk;
-            minTxt.Foreground = flapInk;
-            secTxt.Foreground = flapInk;
-            ampmTxt.Foreground = flapInk;
-            brandTxt.Foreground = GadgetAssets.HexBrush(b.Ink);
+            Brush flapTop = GadgetAssets.Grad(GadgetAssets.Hex(f.BgTop), GadgetAssets.Hex(f.BgBot), 90);
+            Brush flapBot = GadgetAssets.Grad(GadgetAssets.Hex(f.BgBot), GadgetAssets.Hex(f.BgTop), 90);
+            Brush flapBd = GadgetAssets.HexBrush(f.Rim);
+            Brush segOn = GadgetAssets.HexBrush(f.Ink);
+            Brush segOff = GadgetAssets.HexBrush(f.Ink, 14);
+            for (int i = 0; i < 4; i++)
+            {
+                var fl = digitSlots[i];
+                if (fl == null) continue;
+                fl.Shell.BorderBrush = flapBd;
+                fl.TopHalf.Background = flapTop;
+                fl.BotHalf.Background = flapBot;
+                int d = fl.CurrentDigit >= 0 ? fl.CurrentDigit : 0;
+                int mask = SegMask[d % 10];
+                for (int s = 0; s < 7; s++)
+                    fl.Segs[s].Fill = ((mask & (1 << s)) != 0) ? segOn : segOff;
+            }
 
-            bool hasLogoPng = logoImg.Source != null && ShowLogo;
-            logoImg.Visibility = hasLogoPng ? Visibility.Visible : Visibility.Collapsed;
-            brandTxt.Visibility = !hasLogoPng ? Visibility.Visible : Visibility.Collapsed;
-            secCard.Visibility = ShowSec ? Visibility.Visible : Visibility.Collapsed;
+            bool hasLogo = logoImg.Source != null && ShowLogo;
+            logoImg.Visibility = hasLogo ? Visibility.Visible : Visibility.Collapsed;
+            string customBrand = GadgetAssets.Opt(Opts, "brand", "1");
+            brandTxt.Text = (customBrand == "1" || String.IsNullOrEmpty(customBrand)) ? "mocur" : customBrand;
+            brandTxt.Visibility = ShowBrand ? Visibility.Visible : Visibility.Collapsed;
+            secTxt.Visibility = ShowSec ? Visibility.Visible : Visibility.Collapsed;
+            rootCanvas.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
         }
 
         void UpdateClock()
         {
             DateTime now = DateTime.Now;
+            if (now.Second == lastFlipSec) return;
+            lastFlipSec = now.Second;
             int h = Mode24 ? now.Hour : (now.Hour % 12 == 0 ? 12 : now.Hour % 12);
-            hourTxt.Text = h.ToString("00", CultureInfo.InvariantCulture);
-            minTxt.Text = now.Minute.ToString("00", CultureInfo.InvariantCulture);
-            secTxt.Text = now.Second.ToString("00", CultureInfo.InvariantCulture);
-            ampmTxt.Text = Mode24 ? "" : (now.Hour >= 12 ? "PM" : "AM");
+            int[] d = { h / 10, h % 10, now.Minute / 10, now.Minute % 10 };
+            for (int i = 0; i < 4; i++)
+            {
+                if (d[i] != lastDigits[i])
+                {
+                    int prev = lastDigits[i];
+                    lastDigits[i] = d[i];
+                    PaintDigit(i, prev < 0 ? d[i] : prev, d[i], prev >= 0);
+                }
+            }
+            secTxt.Text = ":" + now.Second.ToString("00", CultureInfo.InvariantCulture);
+
+            bool isPm = now.Hour >= 12;
+            bool showAmPm = !Mode24;
+            amPill.Opacity = showAmPm ? (isPm ? 0.36 : 1.0) : 0.22;
+            pmPill.Opacity = showAmPm ? (isPm ? 1.0 : 0.36) : 0.22;
+            Brush lampOn = ShowLamp ? GadgetAssets.HexBrush("#F59E0B") : GadgetAssets.HexBrush("#525252");
+            Brush lampOff = GadgetAssets.HexBrush("#000000", 52);
+            amLamp.Fill = (showAmPm && !isPm) ? lampOn : lampOff;
+            pmLamp.Fill = (showAmPm && isPm) ? lampOn : lampOff;
         }
 
         public void ApplyPalette(string body, string panel)
@@ -457,49 +669,68 @@ namespace NiHubNative
 
         public void PaintDigit(int slot, int fromDigit, int toDigit, bool animate)
         {
-            if (hourTxt == null || minTxt == null || secTxt == null) return;
-            UpdateClock();
+            if (slot < 0 || slot >= 4 || digitSlots[slot] == null) return;
+            var fl = digitSlots[slot];
+            var f = Find(Flaps, FlapKey);
+            Brush segOn = GadgetAssets.HexBrush(f.Ink);
+            Brush segOff = GadgetAssets.HexBrush(f.Ink, 14);
+            int d = ((toDigit % 10) + 10) % 10;
+            fl.CurrentDigit = d;
+            int mask = SegMask[d];
+            for (int s = 0; s < 7; s++)
+                fl.Segs[s].Fill = ((mask & (1 << s)) != 0) ? segOn : segOff;
+
+            if (animate && IsVisible)
+            {
+                var anim = new System.Windows.Media.Animation.DoubleAnimationUsingKeyFrames();
+                anim.KeyFrames.Add(new System.Windows.Media.Animation.LinearDoubleKeyFrame(0.86, System.Windows.Media.Animation.KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(55))));
+                anim.KeyFrames.Add(new System.Windows.Media.Animation.LinearDoubleKeyFrame(1.0, System.Windows.Media.Animation.KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(140))));
+                fl.FlipScale.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+            }
         }
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
+            GadgetAssets.ShowSettings(ref settingsWin, L10n.T("تنظیمات Flip Clock", "Flip Clock Settings"), 350, 560, delegate(StackPanel root, Action rebuild)
+            {
+                var sB = GadgetAssets.SettingsSection(L10n.T("بدنه ساعت", "Clock Casing"));
+                var wpB = new WrapPanel();
+                foreach (var p in Bodies)
+                {
+                    if (p.Key == "cream") continue;
+                    var cp = p;
+                    wpB.Children.Add(GadgetAssets.SettingsPill(cp.Name, BodyKey == cp.Key || (cp.Key == "bone" && BodyKey == "cream"), delegate { Opts["body"] = cp.Key; ScheduleSave(); ApplySkin(); rebuild(); }));
+                }
+                sB.Children.Add(wpB); root.Children.Add(sB);
 
-            var sB = GadgetAssets.SettingsSection("بدنه ساعت");
-            var wpB = new WrapPanel();
-            Action rB = null;
-            rB = delegate { wpB.Children.Clear(); foreach (var p in Bodies) { var cp = p; wpB.Children.Add(GadgetAssets.SettingsPill(cp.Name, BodyKey == cp.Key, delegate { Opts["body"] = cp.Key; ScheduleSave(); ApplySkin(); rB(); })); } };
-            rB(); sB.Children.Add(wpB); root.Children.Add(sB);
+                var sP = GadgetAssets.SettingsSection(L10n.T("پنل داخلی", "Inner Panel"));
+                var wpP = new WrapPanel();
+                foreach (var p in Panels)
+                {
+                    if (p.Key == "sage") continue;
+                    var cp = p;
+                    wpP.Children.Add(GadgetAssets.SettingsPill(cp.Name, PanelKey == cp.Key || (cp.Key == "olive" && PanelKey == "sage"), delegate { Opts["panel"] = cp.Key; ScheduleSave(); ApplySkin(); rebuild(); }));
+                }
+                sP.Children.Add(wpP); root.Children.Add(sP);
 
-            var sP = GadgetAssets.SettingsSection("پنل داخلی");
-            var wpP = new WrapPanel();
-            Action rP = null;
-            rP = delegate { wpP.Children.Clear(); foreach (var p in Panels) { var cp = p; wpP.Children.Add(GadgetAssets.SettingsPill(cp.Name, PanelKey == cp.Key, delegate { Opts["panel"] = cp.Key; ScheduleSave(); ApplySkin(); rP(); })); } };
-            rP(); sP.Children.Add(wpP); root.Children.Add(sP);
+                var sF = GadgetAssets.SettingsSection(L10n.T("صفحه فلیپ‌ها", "Flap Cards"));
+                var wpF = new WrapPanel();
+                foreach (var p in Flaps) { var cp = p; wpF.Children.Add(GadgetAssets.SettingsPill(cp.Name, FlapKey == cp.Key, delegate { Opts["flapFace"] = cp.Key; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sF.Children.Add(wpF); root.Children.Add(sF);
 
-            var sF = GadgetAssets.SettingsSection("صفحه فلیپ‌ها");
-            var wpF = new WrapPanel();
-            Action rF = null;
-            rF = delegate { wpF.Children.Clear(); foreach (var p in Flaps) { var cp = p; wpF.Children.Add(GadgetAssets.SettingsPill(cp.Name, FlapKey == cp.Key, delegate { Opts["flapFace"] = cp.Key; ScheduleSave(); ApplySkin(); rF(); })); } };
-            rF(); sF.Children.Add(wpF); root.Children.Add(sF);
+                var sOpt = GadgetAssets.SettingsSection(L10n.T("نمایش و زمان", "Display & Time"));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle(L10n.T("نمایش ۲۴ ساعته", "24-hour format"), Mode24, delegate(bool v) { Opts["h24"] = v ? "1" : "0"; ScheduleSave(); lastFlipSec = -1; UpdateClock(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle(L10n.T("نمایش ثانیه‌شمار", "Show seconds"), ShowSec, delegate(bool v) { Opts["sec"] = v ? "1" : "0"; Opts["secs"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle(L10n.T("چراغ AM/PM", "AM/PM amber lamp"), ShowLamp, delegate(bool v) { Opts["lamp"] = v ? "1" : "0"; ScheduleSave(); lastFlipSec = -1; UpdateClock(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle(L10n.T("نمایش لوگوی بالا چپ", "Show top-left logo"), ShowLogo, delegate(bool v) { Opts["logo"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle(L10n.T("نمایش برند (mocur)", "Show brand (mocur)"), ShowBrand, delegate(bool v) { Opts["brand"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sOpt);
 
-            var cb24 = new CheckBox { Content = "نمایش ۲۴ ساعته", IsChecked = Mode24, Foreground = Brushes.White, Margin = new Thickness(0, 2, 0, 4) };
-            cb24.Click += delegate { Opts["h24"] = cb24.IsChecked == true ? "1" : "0"; ScheduleSave(); UpdateClock(); };
-            var cbSec = new CheckBox { Content = "نمایش ثانیه‌شمار", IsChecked = ShowSec, Foreground = Brushes.White, Margin = new Thickness(0, 2, 0, 4) };
-            cbSec.Click += delegate { Opts["sec"] = cbSec.IsChecked == true ? "1" : "0"; ScheduleSave(); ApplySkin(); };
-            var cbLogo = new CheckBox { Content = "نمایش لوگو پایین ساعت", IsChecked = ShowLogo, Foreground = Brushes.White, Margin = new Thickness(0, 2, 0, 8) };
-            cbLogo.Click += delegate { Opts["logo"] = cbLogo.IsChecked == true ? "1" : "0"; ScheduleSave(); ApplySkin(); };
-            root.Children.Add(cb24); root.Children.Add(cbSec); root.Children.Add(cbLogo);
-
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(sl); root.Children.Add(sOp);
-
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات Flip Clock", 340, 480, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sVis = GadgetAssets.SettingsSection(L10n.T("ظاهر", "Appearance"));
+                sVis.Children.Add(GadgetAssets.SettingsSlider(L10n.T("گردی گوشه", "Corner radius"), 6, 26, RadVal, "px", delegate(int v) { Opts["radius"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                sVis.Children.Add(GadgetAssets.SettingsSlider(L10n.T("شفافیت", "Opacity"), 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sVis);
+            });
         }
     }
 
@@ -509,9 +740,13 @@ namespace NiHubNative
     /// </summary>
     public sealed class CyberClockWidget : UtilityWidget
     {
-        static readonly string[] ThKeys = { "cyan", "amber", "green", "magenta" };
-        static readonly string[] ThNames = { "فیروزه‌ای", "کهربایی", "سبز ترمینال", "ارغوانی" };
-        static readonly string[] ThHex = { "#38e8ff", "#fbbf24", "#4ade80", "#f472b6" };
+        static readonly string[] ThKeys = { "cyan", "amber", "green", "magenta", "red", "white" };
+        static readonly string[] ThNames = { "فیروزه‌ای", "کهربایی", "سبز ترمینال", "ارغوانی", "قرمز", "سفید" };
+        static readonly string[] ThHex = { "#38e8ff", "#fbbf24", "#4ade80", "#f472b6", "#f87171", "#f8fafc" };
+        static readonly string[] BgKeys = { "0", "1", "2", "3", "4" };
+        static readonly string[] BgNames = { "ترمینال مشکی", "شب سرمه‌ای", "ماتریکس", "بنفش سایبری", "گرافیتی" };
+        static readonly string[] BgTop = { "#081018", "#0a1228", "#05140c", "#140822", "#161920" };
+        static readonly string[] BgBot = { "#04080e", "#050916", "#020a05", "#090412", "#0b0d12" };
 
         public override string Id { get { return "cyberclock"; } }
         public override string Title { get { return "Cyber Clock"; } }
@@ -524,9 +759,11 @@ namespace NiHubNative
         Border crtFrame, scanOverlay;
         TextBlock timeTxt, secTxt, dateTxt, tagTxt;
         Window settingsWin;
+        int lastCyberSec = -1;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string ThemeKey { get { return GadgetAssets.Opt(Opts, "theme", "cyan"); } }
+        string BgKey { get { return GadgetAssets.Opt(Opts, "bg", "0"); } }
         bool Mode24 { get { return GadgetAssets.Opt(Opts, "h24", "1") != "0"; } }
         bool ShowSec { get { return GadgetAssets.Opt(Opts, "sec", "1") != "0"; } }
         bool ShowDate { get { return GadgetAssets.Opt(Opts, "date", "1") != "0"; } }
@@ -576,23 +813,26 @@ namespace NiHubNative
             crtFrame.Child = layers;
             ApplySkin();
             UpdateClock();
-            WhileVisible(TimeSpan.FromMilliseconds(250), UpdateClock);
+            WhileVisible(TimeSpan.FromMilliseconds(500), UpdateClock);
             return crtFrame;
         }
 
         void ApplySkin()
         {
             int ti = Math.Max(0, Array.IndexOf(ThKeys, ThemeKey));
+            int bi = Math.Max(0, Array.IndexOf(BgKeys, BgKey));
             Color c = GadgetAssets.Hex(ThHex[ti]);
             var brush = new SolidColorBrush(c);
             crtFrame.CornerRadius = new CornerRadius(RadVal);
-            crtFrame.BorderBrush = new SolidColorBrush(Color.FromArgb(165, c.R, c.G, c.B));
+            GadgetAssets.SetRoundClip(crtFrame, RadVal);
+            crtFrame.Background = GadgetAssets.Grad(GadgetAssets.Hex(BgTop[bi]), GadgetAssets.Hex(BgBot[bi]), 165);
+            crtFrame.BorderBrush = new SolidColorBrush(Color.FromArgb(175, c.R, c.G, c.B));
             crtFrame.Opacity = GadgetAssets.OpacityFactor(Opts, 245);
             timeTxt.Foreground = brush;
             secTxt.Foreground = new SolidColorBrush(Color.FromArgb(200, c.R, c.G, c.B));
             dateTxt.Foreground = new SolidColorBrush(Color.FromArgb(190, c.R, c.G, c.B));
+            tagTxt.Text = GadgetAssets.Opt(Opts, "tag", "SYS//CLOCK");
             tagTxt.Foreground = brush;
-            timeTxt.Effect = new DropShadowEffect { Color = c, BlurRadius = 14, ShadowDepth = 0, Opacity = 0.72 };
             scanOverlay.Opacity = FxLevel == 0 ? 0 : FxLevel == 1 ? 0.18 : 0.32;
             secTxt.Visibility = ShowSec ? Visibility.Visible : Visibility.Collapsed;
             dateTxt.Visibility = ShowDate ? Visibility.Visible : Visibility.Collapsed;
@@ -601,6 +841,8 @@ namespace NiHubNative
         void UpdateClock()
         {
             DateTime now = DateTime.Now;
+            if (now.Second == lastCyberSec) return;
+            lastCyberSec = now.Second;
             int h = Mode24 ? now.Hour : (now.Hour % 12 == 0 ? 12 : now.Hour % 12);
             timeTxt.Text = h.ToString("00", CultureInfo.InvariantCulture) + ":" + now.Minute.ToString("00", CultureInfo.InvariantCulture);
             secTxt.Text = ":" + now.Second.ToString("00", CultureInfo.InvariantCulture);
@@ -618,163 +860,404 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sT = GadgetAssets.SettingsSection("رنگ فسفری");
-            var wp = new WrapPanel();
-            Action rT = null;
-            rT = delegate { wp.Children.Clear(); for (int i = 0; i < ThKeys.Length; i++) { string k = ThKeys[i]; wp.Children.Add(GadgetAssets.SettingsPill(ThNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); rT(); })); } };
-            rT(); sT.Children.Add(wp); root.Children.Add(sT);
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات Cyber Clock", 340, 520, delegate(StackPanel root, Action rebuild)
+            {
+                var sBg = GadgetAssets.SettingsSection("پس‌زمینه صفحه");
+                var wpBg = new WrapPanel();
+                for (int i = 0; i < BgKeys.Length; i++) { string k = BgKeys[i]; wpBg.Children.Add(GadgetAssets.SettingsPill(BgNames[i], BgKey == k, delegate { Opts["bg"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sBg.Children.Add(wpBg); root.Children.Add(sBg);
 
-            var cb24 = new CheckBox { Content = "۲۴ ساعته", IsChecked = Mode24, Foreground = Brushes.White, Margin = new Thickness(0, 2, 0, 4) };
-            cb24.Click += delegate { Opts["h24"] = cb24.IsChecked == true ? "1" : "0"; ScheduleSave(); UpdateClock(); };
-            var cbSec = new CheckBox { Content = "نمایش ثانیه", IsChecked = ShowSec, Foreground = Brushes.White, Margin = new Thickness(0, 2, 0, 4) };
-            cbSec.Click += delegate { Opts["sec"] = cbSec.IsChecked == true ? "1" : "0"; ScheduleSave(); ApplySkin(); };
-            var cbDt = new CheckBox { Content = "نمایش تاریخ", IsChecked = ShowDate, Foreground = Brushes.White, Margin = new Thickness(0, 2, 0, 8) };
-            cbDt.Click += delegate { Opts["date"] = cbDt.IsChecked == true ? "1" : "0"; ScheduleSave(); ApplySkin(); };
-            root.Children.Add(cb24); root.Children.Add(cbSec); root.Children.Add(cbDt);
+                var sT = GadgetAssets.SettingsSection("رنگ فسفری / نئون");
+                var wp = new WrapPanel();
+                for (int i = 0; i < ThKeys.Length; i++) { string k = ThKeys[i]; wp.Children.Add(GadgetAssets.SettingsPill(ThNames[i], ThemeKey == k, delegate { Opts["theme"] = k; Opts["accent"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sT.Children.Add(wp); root.Children.Add(sT);
 
-            var sFx = GadgetAssets.SettingsSection("افکت خطوط CRT");
-            var wpFx = new WrapPanel();
-            string[] fxNames = { "خاموش", "ملایم", "پررنگ" };
-            Action rFx = null;
-            rFx = delegate { wpFx.Children.Clear(); for (int i = 0; i <= 2; i++) { int ci = i; wpFx.Children.Add(GadgetAssets.SettingsPill(fxNames[i], FxLevel == ci, delegate { Opts["fx"] = ci.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rFx(); })); } };
-            rFx(); sFx.Children.Add(wpFx); root.Children.Add(sFx);
+                var sFx = GadgetAssets.SettingsSection("افکت خطوط CRT");
+                var wpFx = new WrapPanel();
+                string[] fxNames = { "خاموش", "ملایم", "پررنگ" };
+                for (int i = 0; i <= 2; i++) { int ci = i; wpFx.Children.Add(GadgetAssets.SettingsPill(fxNames[i], FxLevel == ci, delegate { Opts["fx"] = ci.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sFx.Children.Add(wpFx); root.Children.Add(sFx);
 
-            var sOp = GadgetAssets.SettingsSection("شفافیت");
-            var sl = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 245, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            sl.ValueChanged += delegate { Opts["opacity"] = ((int)sl.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(sl); root.Children.Add(sOp);
+                var sOpt = GadgetAssets.SettingsSection("نمایش و زمان");
+                sOpt.Children.Add(GadgetAssets.SettingsToggle("۲۴ ساعته", Mode24, delegate(bool v) { Opts["h24"] = v ? "1" : "0"; ScheduleSave(); lastCyberSec = -1; UpdateClock(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle("نمایش ثانیه", ShowSec, delegate(bool v) { Opts["sec"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                sOpt.Children.Add(GadgetAssets.SettingsToggle("نمایش تاریخ", ShowDate, delegate(bool v) { Opts["date"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                var tbTag = new TextBox
+                {
+                    Text = GadgetAssets.Opt(Opts, "tag", "SYS//CLOCK"),
+                    FontFamily = new FontFamily("Consolas"), FontSize = 11,
+                    Background = GadgetAssets.HexBrush("#1c2434"), Foreground = Brushes.White,
+                    BorderBrush = GadgetAssets.HexBrush("#334155"), BorderThickness = new Thickness(1),
+                    Padding = new Thickness(7, 4, 7, 4), Margin = new Thickness(0, 4, 0, 2),
+                    FlowDirection = FlowDirection.LeftToRight
+                };
+                tbTag.TextChanged += delegate { Opts["tag"] = tbTag.Text; ScheduleSave(); ApplySkin(); };
+                sOpt.Children.Add(new TextBlock { Text = "برچسب بالای ساعت:", FontFamily = Theme.Font, FontSize = 10, Foreground = GadgetAssets.HexBrush("#94a3b8"), Margin = new Thickness(0, 4, 0, 2) });
+                sOpt.Children.Add(tbTag);
+                root.Children.Add(sOpt);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات Cyber Clock", 310, 370, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sVis = GadgetAssets.SettingsSection("ظاهر");
+                sVis.Children.Add(GadgetAssets.SettingsSlider("گردی گوشه", 0, 24, RadVal, "px", delegate(int v) { Opts["radius"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                sVis.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 245, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sVis);
+            });
         }
     }
 
     /// <summary>
-    /// Exact native recreation of DualCalendar.gadget (258x150):
-    /// Split card with Shamsi (right half, teal/amber/rose/emerald) and Gregorian (left half, blue/violet/slate/coral),
-    /// supporting exact `dark`, `glass`, AND `light` (#f7f4ee -> #eae5dc — Nima's active theme!),
-    /// corner radius, opacity, and full Settings window!
+    /// Exact 1:1 native recreation of DualCalendar.gadget (242x147 base, auto-expands with global font scale):
+    /// - Top header row (#top): Persian weekday (right) · English weekday (far left)
+    /// - Two side-by-side rounded tinted sub-cards (.half.sham right, .half.greg left) separated by 9px gap (.rule)
+    /// - Glowing 2px vertical accent strip on right edge (inset-inline-start) of each sub-card
+    /// - Big colored day number (31px Bold), month+year (10.5px), bottom tag (شمسی / میلادی)
+    /// - Exact dark, glass, and light (#f7f4ee -> #eae5dc) themes + cfg.js accents & settings!
     /// </summary>
     public sealed class DualCalendarWidget : UtilityWidget
     {
-        static readonly string[] ThKeys = { "light", "dark", "glass" };
-        static readonly string[] ThNames = { "روشن (کرم)", "تیره", "شیشه‌ای" };
-        static readonly string[] AccSKeys = { "teal", "amber", "rose", "emerald" };
-        static readonly string[] AccSHex = { "#0d9488", "#d97706", "#e11d48", "#059669" };
-        static readonly string[] AccGKeys = { "blue", "violet", "slate", "coral" };
-        static readonly string[] AccGHex = { "#2563eb", "#7c3aed", "#475569", "#ea580c" };
+        static readonly string[] ThKeys = { "dark", "glass", "light" };
+        static readonly string[] ThNames = { "تیره", "شیشه‌ای", "روشن" };
+        static readonly string[] AccSKeys = { "teal", "green", "blue", "amber" };
+        static readonly string[] AccSNames = { "فیروزه‌ای", "سبز", "آبی", "کهربایی" };
+        static readonly string[] AccSHex = { "#22c7c0", "#50dc8c", "#4d96e1", "#ffb446" };
+        static readonly string[] AccGKeys = { "violet", "blue", "pink", "orange" };
+        static readonly string[] AccGNames = { "بنفش", "آبی", "صورتی", "نارنجی" };
+        static readonly string[] AccGHex = { "#8b7bf7", "#4d96e1", "#e878be", "#f09650" };
 
         public override string Id { get { return "dualcalendar"; } }
         public override string Title { get { return "تقویم دوگانه"; } }
         public override string Category { get { return "time"; } }
         public override bool HasSettings { get { return true; } }
         protected override bool OwnSurface { get { return true; } }
-        protected override Size BaseSize { get { return new Size(258, 150); } }
+        protected override Size BaseSize { get { return new Size(dynamicWidth, dynamicHeight); } }
         protected override int DefaultRow { get { return 7; } }
 
-        Border card, divLine, sBar, gBar;
-        TextBlock sTag, sWeek, sDay, sMonth, gTag, gWeek, gDay, gMonth;
+        double dynamicWidth = 242;
+        double dynamicHeight = 147;
+        Border card, topSheen, sHalf, gHalf, sEdge, gEdge;
+        TextBlock sWeek, sepDot, gWeek, sDay, sMonth, sTag, gDay, gMonth, gTag;
         Window settingsWin;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
         string ThemeKey { get { return GadgetAssets.Opt(Opts, "theme", "light"); } }
         string AccS { get { return GadgetAssets.Opt(Opts, "accS", "teal"); } }
-        string AccG { get { return GadgetAssets.Opt(Opts, "accG", "blue"); } }
-        int RadVal { get { return GadgetAssets.OptInt(Opts, "rad", 16, 4, 24); } }
+        string AccG { get { return GadgetAssets.Opt(Opts, "accG", "violet"); } }
+        int RadVal { get { return GadgetAssets.OptInt(Opts, "rad", 16, 0, 28); } }
 
         public DualCalendarWidget(NativeStore store) : base(store) { }
+
+        internal TextBlock TopSeparatorElement { get { return sepDot; } }
+        internal TextBlock ShamsiTagElement { get { return sTag; } }
+        internal TextBlock GregorianTagElement { get { return gTag; } }
+
+        static Color ResolveAccS(string key)
+        {
+            if (key == "emerald") key = "green";
+            int idx = Array.IndexOf(AccSKeys, key);
+            return GadgetAssets.Hex(AccSHex[idx >= 0 ? idx : 0]);
+        }
+
+        static Color ResolveAccG(string key)
+        {
+            if (key == "coral") key = "orange";
+            if (key == "slate") key = "blue";
+            int idx = Array.IndexOf(AccGKeys, key);
+            return GadgetAssets.Hex(AccGHex[idx >= 0 ? idx : 0]);
+        }
 
         protected override UIElement BuildContent()
         {
             card = new Border
             {
-                Width = 258, Height = 150,
+                Width = 242,
                 CornerRadius = new CornerRadius(RadVal),
                 BorderThickness = new Thickness(1),
-                FlowDirection = FlowDirection.LeftToRight,
-                Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 3, Opacity = 0.24, Color = Colors.Black }
+                FlowDirection = FlowDirection.RightToLeft,
+                ClipToBounds = true
             };
 
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var layers = new Grid();
+            topSheen = new Border
+            {
+                IsHitTestVisible = false,
+                Background = new RadialGradientBrush(Color.FromArgb(18, 255, 255, 255), Color.FromArgb(0, 255, 255, 255))
+                {
+                    Center = new Point(0.5, 0.0),
+                    GradientOrigin = new Point(0.5, 0.0),
+                    RadiusX = 0.85,
+                    RadiusY = 0.70
+                }
+            };
+            layers.Children.Add(topSheen);
 
-            // LEFT half: Gregorian (LTR)
-            var gSide = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(6) };
-            gTag = new TextBlock { Text = "GREGORIAN", FontFamily = new FontFamily("Segoe UI"), FontSize = 8.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
-            gWeek = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 11, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 3, 0, 0) };
-            gBar = new Border { Width = 28, Height = 3, CornerRadius = new CornerRadius(1.5), Margin = new Thickness(0, 5, 0, 3) };
-            gDay = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 42, FontWeight = FontWeights.Bold, LineHeight = 44, HorizontalAlignment = HorizontalAlignment.Center };
-            gMonth = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 10.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 3, 0, 0) };
-            gSide.Children.Add(gTag); gSide.Children.Add(gWeek); gSide.Children.Add(gBar); gSide.Children.Add(gDay); gSide.Children.Add(gMonth);
-            Grid.SetColumn(gSide, 0);
-            grid.Children.Add(gSide);
+            var body = new Grid { Margin = new Thickness(11, 9, 11, 10) };
+            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            divLine = new Border { Width = 1, Margin = new Thickness(0, 14, 0, 14) };
-            Grid.SetColumn(divLine, 1);
-            grid.Children.Add(divLine);
+            // #top header row: Persian weekday (right) · English weekday (far left)
+            var topBar = new DockPanel { LastChildFill = true };
+            sWeek = new TextBlock
+            {
+                FontFamily = Theme.Font,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(sWeek, Dock.Left); // In RTL, Dock.Left = visual RIGHT
+            topBar.Children.Add(sWeek);
 
-            // RIGHT half: Shamsi (RTL)
-            var sSide = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(6), FlowDirection = FlowDirection.RightToLeft };
-            sTag = new TextBlock { Text = "خورشیدی", FontFamily = Theme.Font, FontSize = 9, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
-            sWeek = new TextBlock { FontFamily = Theme.Font, FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 0) };
-            sBar = new Border { Width = 28, Height = 3, CornerRadius = new CornerRadius(1.5), Margin = new Thickness(0, 5, 0, 3) };
-            sDay = new TextBlock { FontFamily = Theme.Font, FontSize = 42, FontWeight = FontWeights.Bold, LineHeight = 44, HorizontalAlignment = HorizontalAlignment.Center };
-            sMonth = new TextBlock { FontFamily = Theme.Font, FontSize = 11, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 3, 0, 0) };
-            sSide.Children.Add(sTag); sSide.Children.Add(sWeek); sSide.Children.Add(sBar); sSide.Children.Add(sDay); sSide.Children.Add(sMonth);
-            Grid.SetColumn(sSide, 2);
-            grid.Children.Add(sSide);
+            sepDot = new TextBlock
+            {
+                Text = "·",
+                FontFamily = Theme.Font,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(7, 0, 7, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(sepDot, Dock.Left);
+            topBar.Children.Add(sepDot);
 
-            card.Child = grid;
+            gWeek = new TextBlock
+            {
+                FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 11,
+                FontWeight = FontWeights.Normal,
+                FlowDirection = FlowDirection.LeftToRight,
+                HorizontalAlignment = HorizontalAlignment.Right, // In RTL DockPanel fill, Right = visual FAR LEFT (margin-inline-start: auto)
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            topBar.Children.Add(gWeek);
+            Grid.SetRow(topBar, 0);
+            body.Children.Add(topBar);
+
+            // #split: .half.sham (right) | .rule (9px gap) | .half.greg (left)
+            var split = new Grid();
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(9) });
+            split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            sHalf = BuildHalfCard(true, out sEdge, out sDay, out sMonth, out sTag);
+            Grid.SetColumn(sHalf, 0); // In RTL, col 0 = visual RIGHT
+            split.Children.Add(sHalf);
+
+            gHalf = BuildHalfCard(false, out gEdge, out gDay, out gMonth, out gTag);
+            Grid.SetColumn(gHalf, 2); // In RTL, col 2 = visual LEFT
+            split.Children.Add(gHalf);
+
+            Grid.SetRow(split, 2);
+            body.Children.Add(split);
+
+            layers.Children.Add(body);
+            card.Child = layers;
+            card.Loaded += delegate { RecomputeSize(); };
             ApplySkin();
             UpdateDates();
+            RecomputeSize();
             WhileVisible(TimeSpan.FromSeconds(30), UpdateDates);
             return card;
+        }
+
+        Border BuildHalfCard(bool isShamsi, out Border edgeBar, out TextBlock bigTxt, out TextBlock monTxt, out TextBlock tagTxt)
+        {
+            var half = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                ClipToBounds = true
+            };
+            GadgetAssets.SetRoundClip(half, 11);
+
+            var inner = new Grid();
+
+            // .half::before — 2px glowing accent strip at inset-inline-start: 0 (visual RIGHT edge in RTL), top/bottom 14%
+            edgeBar = new Border
+            {
+                Width = 2,
+                CornerRadius = new CornerRadius(1),
+                HorizontalAlignment = HorizontalAlignment.Left, // In RTL Grid, Left = visual RIGHT edge (inline-start)
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Margin = new Thickness(0, 14, 0, 14),
+                IsHitTestVisible = false
+            };
+            inner.Children.Add(edgeBar);
+
+            var content = new Grid
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(6, 5, 6, 6)
+            };
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            bigTxt = new TextBlock
+            {
+                FontFamily = isShamsi ? Theme.Font : new FontFamily("Segoe UI"),
+                FontSize = 31,
+                FontWeight = FontWeights.Bold,
+                FlowDirection = isShamsi ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -3, 0, -1)
+            };
+            Grid.SetRow(bigTxt, 0);
+            content.Children.Add(bigTxt);
+
+            monTxt = new TextBlock
+            {
+                FontFamily = isShamsi ? Theme.Font : new FontFamily("Segoe UI"),
+                FontSize = 10.5,
+                FontWeight = FontWeights.Medium,
+                FlowDirection = isShamsi ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            Grid.SetRow(monTxt, 1);
+            content.Children.Add(monTxt);
+
+            tagTxt = new TextBlock
+            {
+                Text = isShamsi ? "شمسی" : "میلادی",
+                FontFamily = Theme.Font,
+                FontSize = 8.5,
+                FontWeight = FontWeights.Normal,
+                FlowDirection = FlowDirection.RightToLeft,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            Grid.SetRow(tagTxt, 2);
+            content.Children.Add(tagTxt);
+
+            inner.Children.Add(content);
+            half.Child = inner;
+            return half;
+        }
+
+        public void RecomputeSize()
+        {
+            if (card == null) return;
+            double f = Math.Max(1.0, GlobalFontFactor);
+            double newW = Math.Round(242.0 * f);
+            bool changed = Math.Abs(newW - dynamicWidth) > 0.5;
+            dynamicWidth = newW;
+            card.Width = dynamicWidth;
+            card.Height = double.NaN;
+            card.Measure(new Size(dynamicWidth, double.PositiveInfinity));
+            double needed = Math.Max(Math.Round(147.0 * (1.0 + (f - 1.0) * 0.65)), Math.Ceiling(card.DesiredSize.Height) + 6.0);
+            if (Math.Abs(needed - dynamicHeight) > 0.5)
+            {
+                dynamicHeight = needed;
+                changed = true;
+            }
+            card.Height = dynamicHeight;
+            if (changed) ApplyScale();
+            GadgetAssets.SetRoundClip(card, RadVal);
+            if (sHalf != null) GadgetAssets.SetRoundClip(sHalf, 11);
+            if (gHalf != null) GadgetAssets.SetRoundClip(gHalf, 11);
+        }
+
+        protected override void OnGlobalFontScaleChanged()
+        {
+            RecomputeSize();
         }
 
         void ApplySkin()
         {
             string th = ThemeKey;
             bool isLight = th == "light";
-            Color cs = GadgetAssets.Hex(AccSHex[Math.Max(0, Array.IndexOf(AccSKeys, AccS))]);
-            Color cg = GadgetAssets.Hex(AccGHex[Math.Max(0, Array.IndexOf(AccGKeys, AccG))]);
+            Color cs = ResolveAccS(AccS);
+            Color cg = ResolveAccG(AccG);
+            double op = GadgetAssets.OpacityFactor(Opts, 255);
 
             card.CornerRadius = new CornerRadius(RadVal);
-            card.Opacity = GadgetAssets.OpacityFactor(Opts, 255);
+            GadgetAssets.SetRoundClip(card, RadVal);
+            card.Opacity = op;
 
             if (isLight)
             {
-                card.Background = GadgetAssets.Grad(GadgetAssets.Hex("#f7f4ee"), GadgetAssets.Hex("#eae5dc"), 165);
-                card.BorderBrush = GadgetAssets.HexBrush("#1c1a16", 34);
-                divLine.Background = GadgetAssets.HexBrush("#1c1a16", 28);
+                // Exact DualCalendar.gadget body.light #card & .half.sham / .half.greg
+                card.Background = GadgetAssets.Grad(GadgetAssets.Hex("#f7f4ee"), GadgetAssets.Hex("#eae5dc"), 180);
+                card.BorderBrush = new SolidColorBrush(Color.FromArgb(41, 60, 50, 35));
+                topSheen.Visibility = Visibility.Collapsed;
+
+                sWeek.Foreground = GadgetAssets.HexBrush("#5d5346");
+                sepDot.Foreground = GadgetAssets.HexBrush("#9b9082");
+                gWeek.Foreground = GadgetAssets.HexBrush("#7b7062");
+
+                sHalf.Background = GadgetAssets.Grad(Color.FromArgb(46, cs.R, cs.G, cs.B), Color.FromArgb(15, cs.R, cs.G, cs.B), 180);
+                // Exact DualCalendar.gadget app.css:49 soft lavender tint on .half.greg in light mode
+                Color gTint = GadgetAssets.Hex("#8b7bf7");
+                gHalf.Background = GadgetAssets.Grad(Color.FromArgb(46, gTint.R, gTint.G, gTint.B), Color.FromArgb(15, gTint.R, gTint.G, gTint.B), 180);
+
+                sDay.Foreground = GadgetAssets.HexBrush("#0f6f69");
+                gDay.Foreground = GadgetAssets.HexBrush("#5a4b9e");
+                sDay.Effect = null;
+                gDay.Effect = null;
+                sMonth.Foreground = GadgetAssets.HexBrush("#3a3327");
+                gMonth.Foreground = GadgetAssets.HexBrush("#3a3327");
+                sTag.Foreground = GadgetAssets.HexBrush("#847a6b");
+                gTag.Foreground = GadgetAssets.HexBrush("#847a6b");
             }
             else if (th == "glass")
             {
-                card.Background = GadgetAssets.Grad(Color.FromArgb(160, 22, 30, 44), Color.FromArgb(132, 12, 18, 28), 165);
-                card.BorderBrush = GadgetAssets.HexBrush("#ffffff", 56);
-                divLine.Background = GadgetAssets.HexBrush("#ffffff", 34);
+                // Exact DualCalendar.gadget body.glass #card
+                var gb = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+                gb.GradientStops.Add(new GradientStop(Color.FromArgb(41, 255, 255, 255), 0.0));
+                gb.GradientStops.Add(new GradientStop(Color.FromArgb(23, 232, 238, 246), 0.55));
+                gb.GradientStops.Add(new GradientStop(Color.FromArgb(13, 255, 255, 255), 1.0));
+                gb.Freeze();
+                card.Background = gb;
+                card.BorderBrush = new SolidColorBrush(Color.FromArgb(36, 255, 255, 255));
+                topSheen.Visibility = Visibility.Visible;
+
+                ApplyDarkOrGlassText(cs, cg);
             }
             else
             {
-                card.Background = GadgetAssets.Grad(GadgetAssets.Hex("#19202e"), GadgetAssets.Hex("#101520"), 165);
-                card.BorderBrush = GadgetAssets.HexBrush("#ffffff", 30);
-                divLine.Background = GadgetAssets.HexBrush("#ffffff", 26);
+                // Exact DualCalendar.gadget dark #card
+                card.Background = GadgetAssets.Grad(Color.FromArgb(235, 28, 34, 44), Color.FromArgb(240, 14, 18, 24), 180);
+                card.BorderBrush = new SolidColorBrush(Color.FromArgb(18, 255, 255, 255));
+                topSheen.Visibility = Visibility.Visible;
+
+                ApplyDarkOrGlassText(cs, cg);
             }
 
-            var ink = GadgetAssets.HexBrush(isLight ? "#16181d" : "#f8fafc");
-            var muted = GadgetAssets.HexBrush(isLight ? "#525866" : "#9aa6b8");
+            // Glowing 2px vertical edge accent strips (.half.sham::before & .half.greg::before)
+            sEdge.Background = new SolidColorBrush(cs);
+            gEdge.Background = new SolidColorBrush(cg);
+            var sGlow = new DropShadowEffect { Color = cs, BlurRadius = 9, ShadowDepth = 0, Opacity = isLight ? 0.55 : 0.85 };
+            sGlow.Freeze();
+            sEdge.Effect = sGlow;
+            var gGlow = new DropShadowEffect { Color = cg, BlurRadius = 9, ShadowDepth = 0, Opacity = isLight ? 0.55 : 0.85 };
+            gGlow.Freeze();
+            gEdge.Effect = gGlow;
+        }
 
-            sBar.Background = new SolidColorBrush(cs);
-            gBar.Background = new SolidColorBrush(cg);
-            sTag.Foreground = new SolidColorBrush(cs);
-            gTag.Foreground = new SolidColorBrush(cg);
-            sDay.Foreground = ink; gDay.Foreground = ink;
-            sWeek.Foreground = muted; gWeek.Foreground = muted;
-            sMonth.Foreground = muted; gMonth.Foreground = muted;
+        void ApplyDarkOrGlassText(Color cs, Color cg)
+        {
+            sWeek.Foreground = GadgetAssets.HexBrush("#c9d7e2");
+            sepDot.Foreground = GadgetAssets.HexBrush("#5d707e");
+            gWeek.Foreground = GadgetAssets.HexBrush("#9fb3c2");
+
+            sHalf.Background = GadgetAssets.Grad(Color.FromArgb(41, cs.R, cs.G, cs.B), Color.FromArgb(8, 255, 255, 255), 180);
+            gHalf.Background = GadgetAssets.Grad(Color.FromArgb(41, cg.R, cg.G, cg.B), Color.FromArgb(8, 255, 255, 255), 180);
+
+            sDay.Foreground = GadgetAssets.HexBrush("#eafffb");
+            gDay.Foreground = GadgetAssets.HexBrush("#f2efff");
+            var ds = new DropShadowEffect { Color = cs, BlurRadius = 14, ShadowDepth = 0, Opacity = 0.72 };
+            ds.Freeze();
+            sDay.Effect = ds;
+            var dg = new DropShadowEffect { Color = cg, BlurRadius = 14, ShadowDepth = 0, Opacity = 0.72 };
+            dg.Freeze();
+            gDay.Effect = dg;
+
+            sMonth.Foreground = GadgetAssets.HexBrush("#e6eef4");
+            gMonth.Foreground = GadgetAssets.HexBrush("#e6eef4");
+            sTag.Foreground = GadgetAssets.HexBrush("#7c8e9c");
+            gTag.Foreground = GadgetAssets.HexBrush("#7c8e9c");
         }
 
         void UpdateDates()
@@ -793,56 +1276,28 @@ namespace NiHubNative
 
         public override void OpenSettings()
         {
-            if (settingsWin != null && settingsWin.IsVisible) { settingsWin.Activate(); return; }
-            var root = new StackPanel();
-            var sT = GadgetAssets.SettingsSection("پوسته");
-            var wpT = new WrapPanel();
-            Action rT = null;
-            rT = delegate { wpT.Children.Clear(); for (int i = 0; i < ThKeys.Length; i++) { string k = ThKeys[i]; wpT.Children.Add(GadgetAssets.SettingsPill(ThNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); rT(); })); } };
-            rT(); sT.Children.Add(wpT); root.Children.Add(sT);
-
-            var sS = GadgetAssets.SettingsSection("رنگ بخش خورشیدی");
-            var wpS = new WrapPanel();
-            Action rS = null;
-            rS = delegate
+            GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم دوگانه", 330, 440, delegate(StackPanel root, Action rebuild)
             {
-                wpS.Children.Clear();
-                for (int i = 0; i < AccSKeys.Length; i++)
-                {
-                    string k = AccSKeys[i];
-                    var b = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccSHex[i]), BorderBrush = AccS == k ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(AccS == k ? 2.5 : 1), Cursor = Cursors.Hand };
-                    b.Click += delegate { Opts["accS"] = k; ScheduleSave(); ApplySkin(); rS(); };
-                    wpS.Children.Add(b);
-                }
-            };
-            rS(); sS.Children.Add(wpS); root.Children.Add(sS);
+                var sT = GadgetAssets.SettingsSection("تم");
+                var wpT = new WrapPanel();
+                for (int i = 0; i < ThKeys.Length; i++) { string k = ThKeys[i]; wpT.Children.Add(GadgetAssets.SettingsPill(ThNames[i], ThemeKey == k, delegate { Opts["theme"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sT.Children.Add(wpT); root.Children.Add(sT);
 
-            var sG = GadgetAssets.SettingsSection("رنگ بخش میلادی");
-            var wpG = new WrapPanel();
-            Action rG = null;
-            rG = delegate
-            {
-                wpG.Children.Clear();
-                for (int i = 0; i < AccGKeys.Length; i++)
-                {
-                    string k = AccGKeys[i];
-                    var b = new Button { Width = 26, Height = 26, Margin = new Thickness(0, 0, 6, 6), Background = GadgetAssets.HexBrush(AccGHex[i]), BorderBrush = AccG == k ? Brushes.White : Brushes.Gray, BorderThickness = new Thickness(AccG == k ? 2.5 : 1), Cursor = Cursors.Hand };
-                    b.Click += delegate { Opts["accG"] = k; ScheduleSave(); ApplySkin(); rG(); };
-                    wpG.Children.Add(b);
-                }
-            };
-            rG(); sG.Children.Add(wpG); root.Children.Add(sG);
+                var sS = GadgetAssets.SettingsSection("لهجهٔ شمسی");
+                var wpS = new WrapPanel();
+                for (int i = 0; i < AccSKeys.Length; i++) { string k = AccSKeys[i]; wpS.Children.Add(GadgetAssets.SettingsSwatch(AccSHex[i], AccS == k, delegate { Opts["accS"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sS.Children.Add(wpS); root.Children.Add(sS);
 
-            var sOp = GadgetAssets.SettingsSection("گردی گوشه و شفافیت");
-            var slR = new Slider { Minimum = 4, Maximum = 24, Value = RadVal, FlowDirection = FlowDirection.LeftToRight, Margin = new Thickness(0, 0, 0, 6) };
-            slR.ValueChanged += delegate { Opts["rad"] = ((int)slR.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            var slO = new Slider { Minimum = 60, Maximum = 255, Value = GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), FlowDirection = FlowDirection.LeftToRight };
-            slO.ValueChanged += delegate { Opts["opacity"] = ((int)slO.Value).ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); };
-            sOp.Children.Add(slR); sOp.Children.Add(slO); root.Children.Add(sOp);
+                var sG = GadgetAssets.SettingsSection("لهجهٔ میلادی");
+                var wpG = new WrapPanel();
+                for (int i = 0; i < AccGKeys.Length; i++) { string k = AccGKeys[i]; wpG.Children.Add(GadgetAssets.SettingsSwatch(AccGHex[i], AccG == k, delegate { Opts["accG"] = k; ScheduleSave(); ApplySkin(); rebuild(); })); }
+                sG.Children.Add(wpG); root.Children.Add(sG);
 
-            settingsWin = GadgetAssets.CreateSettingsWindow("تنظیمات تقویم دوگانه", 320, 410, root);
-            settingsWin.Closed += delegate { settingsWin = null; };
-            settingsWin.Show();
+                var sOp = GadgetAssets.SettingsSection("ظاهر");
+                sOp.Children.Add(GadgetAssets.SettingsSlider("گردی گوشه", 0, 28, RadVal, "px", delegate(int v) { Opts["rad"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                sOp.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sOp);
+            });
         }
     }
 }
