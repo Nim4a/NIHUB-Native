@@ -1555,9 +1555,13 @@ namespace NiHubNative
         readonly int[] pollGate = new int[1];
         readonly HashSet<string> busyAdapters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         List<NetAdapterInfo> lastAdapters = new List<NetAdapterInfo>();
+        BluetoothStatusInfo lastBluetooth = null;
+        bool busyBluetooth = false;
         string lastAdaptersSig = "";
         string lastError = "";
         double dynamicHeight = 148;
+        internal UIElement BluetoothRowElement { get; private set; }
+        internal StackPanel RowsContainer { get { return rows; } }
 
         static readonly string[] ColorKeys = { "emerald", "teal", "sky", "blue", "indigo", "violet", "rose", "coral", "amber", "slate" };
         static readonly string[] ColorLightHex = { "#059669", "#0D9488", "#0284C7", "#2563EB", "#4F46E5", "#7C3AED", "#E11D48", "#EA580C", "#D97706", "#334155" };
@@ -1594,6 +1598,7 @@ namespace NiHubNative
         string NetOkKey  { get { return NormalizeColorKey(GadgetAssets.Opt(Opts, "ok_color", "emerald"), "emerald"); } }
         int Density { get { return GadgetAssets.OptInt(Opts, "density", 0, 0, 2); } }
         int PollSec { get { return GadgetAssets.OptInt(Opts, "interval", 5, 1, 60); } }
+        bool FilterBluetooth { get { return GadgetAssets.Opt(Opts, "f_bt", "1") != "0"; } }
         bool FilterWifi { get { return GadgetAssets.Opt(Opts, "f_wifi", "1") != "0"; } }
         bool FilterEth { get { return GadgetAssets.Opt(Opts, "f_eth", "1") != "0"; } }
         bool FilterTunnel { get { return GadgetAssets.Opt(Opts, "f_tunnel", GadgetAssets.Opt(Opts, "virtual", "1")) != "0"; } }
@@ -1653,6 +1658,7 @@ namespace NiHubNative
                 lastError = "";
                 lastAdaptersSig = "";
                 NativeSystem.InvalidateNetshCache();
+                NativeSystem.InvalidateBluetoothCache();
                 RefreshAsync();
             };
             DockPanel.SetDock(liveHalo, Dock.Right);
@@ -1691,12 +1697,13 @@ namespace NiHubNative
             try
             {
                 var initial = NativeSystem.ListNetworkAdapters();
+                lastBluetooth = NativeSystem.GetBluetoothStatus();
                 ApplyAdapters(initial);
             }
             catch { }
 
             pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(PollSec) };
-            pollTimer.Tick += delegate { if (IsVisible && busyAdapters.Count == 0) RefreshAsync(); };
+            pollTimer.Tick += delegate { if (IsVisible && busyAdapters.Count == 0 && !busyBluetooth) RefreshAsync(); };
             IsVisibleChanged += delegate
             {
                 if (IsVisible) { pollTimer.Interval = TimeSpan.FromSeconds(PollSec); pollTimer.Start(); RefreshAsync(); }
@@ -1769,6 +1776,20 @@ namespace NiHubNative
                 Canvas.SetLeft(dot, 10.5); Canvas.SetTop(dot, 17.9);
                 c.Children.Add(dot);
             }
+            else if (kind == "bluetooth")
+            {
+                Brush col = active ? okB : offB;
+                c.Children.Add(new System.Windows.Shapes.Path
+                {
+                    Data = Geometry.Parse("M 6.5,7 L 17.5,17 L 12,21 V 3 L 17.5,7 L 6.5,17"),
+                    Stroke = col,
+                    StrokeThickness = 1.9,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Opacity = active ? 1.0 : 0.48
+                });
+            }
             else if (kind == "tunnel")
             {
                 Brush col = active ? acB : offB;
@@ -1807,18 +1828,42 @@ namespace NiHubNative
             return new Viewbox { Width = 16, Height = 16, Stretch = Stretch.Uniform, Child = c };
         }
 
+        sealed class NetworkPollSnapshot
+        {
+            public List<NetAdapterInfo> Adapters;
+            public BluetoothStatusInfo Bluetooth;
+        }
+
         void RefreshAsync()
         {
             GadgetAssets.RunBgGate(pollGate, delegate
             {
-                return NativeSystem.ListNetworkAdapters();
-            }, ApplyAdapters, Dispatcher);
+                return new NetworkPollSnapshot
+                {
+                    Adapters = NativeSystem.ListNetworkAdapters(),
+                    Bluetooth = NativeSystem.GetBluetoothStatus()
+                };
+            }, delegate(NetworkPollSnapshot snap)
+            {
+                if (snap == null) return;
+                lastBluetooth = snap.Bluetooth;
+                ApplyAdapters(snap.Adapters);
+            }, Dispatcher);
+        }
+
+        internal void ApplyBluetoothForTest(BluetoothStatusInfo bt)
+        {
+            lastBluetooth = bt;
+            lastAdaptersSig = "";
+            ApplyAdapters(lastAdapters);
         }
 
         void ApplyAdapters(List<NetAdapterInfo> allAdapters)
         {
             if (allAdapters == null || rows == null) return;
             lastAdapters = allAdapters;
+
+            bool showBt = FilterBluetooth && lastBluetooth != null && lastBluetooth.Present;
 
             // Exact gadget.js sort: Enabled+Up first, Enabled+Down second, Disabled last, then name
             var adapters = allAdapters.Where(a =>
@@ -1834,6 +1879,9 @@ namespace NiHubNative
 
             var sigSb = new System.Text.StringBuilder();
             sigSb.Append(NetTheme).Append('|').Append(NetAccKey).Append('|').Append(NetOkKey).Append('|').Append(Density).Append('|').Append(CardRad).Append('|').Append(L10n.Lang).Append('|').Append(lastError).Append('|');
+            sigSb.Append(showBt ? "BT1:" : "BT0:");
+            if (lastBluetooth != null)
+                sigSb.Append(lastBluetooth.Present ? '1' : '0').Append(':').Append(lastBluetooth.Enabled ? '1' : '0').Append(':').Append(lastBluetooth.ConnectedCount).Append(':').Append(lastBluetooth.ConnectedName ?? "").Append(':').Append(busyBluetooth ? 'B' : 'I').Append('|');
             foreach (var a in adapters)
                 sigSb.Append(a.Name).Append(':').Append(a.AdminEnabled ? '1' : '0').Append(':').Append(a.Up ? '1' : '0').Append(':').Append(a.Signal).Append(':').Append(a.IPv4).Append(':').Append(busyAdapters.Contains(a.Name) ? 'B' : 'I').Append(';');
             string sig = sigSb.ToString();
@@ -1874,7 +1922,7 @@ namespace NiHubNative
             double minRowH = Density == 0 ? 30 : Density == 1 ? 34 : 38;
             double rowRad = Math.Max(4, Math.Min(17, CardRad - 5));
 
-            bool anyBusy = busyAdapters.Count > 0;
+            bool anyBusy = busyAdapters.Count > 0 || busyBluetooth;
             if (!String.IsNullOrEmpty(lastError))
             {
                 liveDot.Fill = GadgetAssets.HexBrush("#F87171");
@@ -1897,7 +1945,128 @@ namespace NiHubNative
             }
 
             rows.Children.Clear();
-            if (adapters.Count == 0)
+            BluetoothRowElement = null;
+
+            if (showBt)
+            {
+                bool btOn = lastBluetooth.Enabled;
+                bool btBusy = busyBluetooth;
+                bool btConnected = btOn && lastBluetooth.ConnectedCount > 0;
+
+                var btGrid = new Grid();
+                btGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+                btGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                btGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var btIco = BuildVectorIcon("bluetooth", btOn, -1, okBrush, warnBrush, offBrush, accBrush);
+                var btIcoFe = btIco as FrameworkElement;
+                if (btIcoFe != null)
+                {
+                    btIcoFe.VerticalAlignment = VerticalAlignment.Center;
+                    btIcoFe.HorizontalAlignment = HorizontalAlignment.Center;
+                }
+                Grid.SetColumn(btIco, 0);
+                btGrid.Children.Add(btIco);
+
+                var btInfo = new StackPanel
+                {
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 8, 0)
+                };
+                btInfo.Children.Add(new TextBlock
+                {
+                    Text = L10n.T("بلوتوث", "Bluetooth"),
+                    FontFamily = L10n.UiFont,
+                    FontSize = fs,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = btOn ? fgBrush : fg2Brush,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    HorizontalAlignment = HorizontalAlignment.Left
+                });
+
+                if (btBusy)
+                {
+                    btInfo.Children.Add(new TextBlock
+                    {
+                        Text = L10n.T("در حال تغییر…", "Switching…"),
+                        FontFamily = L10n.UiFont,
+                        FontSize = fsi,
+                        Foreground = warnBrush,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        HorizontalAlignment = HorizontalAlignment.Left
+                    });
+                }
+                else if (btConnected && !String.IsNullOrEmpty(lastBluetooth.ConnectedName))
+                {
+                    string sub = lastBluetooth.ConnectedCount > 1
+                        ? lastBluetooth.ConnectedName + " +" + (lastBluetooth.ConnectedCount - 1).ToString(CultureInfo.InvariantCulture)
+                        : lastBluetooth.ConnectedName;
+                    btInfo.Children.Add(new TextBlock
+                    {
+                        Text = sub,
+                        FontFamily = new FontFamily("Segoe UI, Vazirmatn, Tahoma"),
+                        FontSize = fsi,
+                        Foreground = fg2Brush,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        FlowDirection = FlowDirection.LeftToRight,
+                        HorizontalAlignment = HorizontalAlignment.Left
+                    });
+                }
+                Grid.SetColumn(btInfo, 1);
+                btGrid.Children.Add(btInfo);
+
+                var btSw = new Border
+                {
+                    Width = 34,
+                    Height = 18,
+                    CornerRadius = new CornerRadius(9),
+                    Background = btOn ? trackOn : trackOff,
+                    BorderBrush = lineBrush,
+                    BorderThickness = new Thickness(1),
+                    Opacity = btBusy ? 0.55 : 1.0,
+                    Padding = new Thickness(1),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FlowDirection = FlowDirection.LeftToRight,
+                    Cursor = btBusy ? Cursors.Wait : Cursors.Hand,
+                    Child = new Ellipse
+                    {
+                        Width = 14,
+                        Height = 14,
+                        Fill = btOn ? okBrush : knobOff,
+                        HorizontalAlignment = btOn ? HorizontalAlignment.Left : HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                Grid.SetColumn(btSw, 2);
+                btGrid.Children.Add(btSw);
+
+                var btBox = new Border
+                {
+                    Background = rowBg,
+                    CornerRadius = new CornerRadius(rowRad),
+                    Padding = new Thickness(padH, padV, padH, padV),
+                    MinHeight = minRowH,
+                    Opacity = btOn ? 1.0 : 0.62,
+                    Margin = new Thickness(0, 0, 0, adapters.Count > 0 ? rowGap : 0),
+                    Cursor = btBusy ? Cursors.Wait : Cursors.Hand,
+                    ToolTip = btOn ? L10n.T("خاموش کردن بلوتوث", "Turn off Bluetooth")
+                                   : L10n.T("روشن کردن بلوتوث", "Turn on Bluetooth"),
+                    Child = btGrid
+                };
+                btBox.MouseEnter += delegate { btBox.Background = rowHover; };
+                btBox.MouseLeave += delegate { btBox.Background = rowBg; };
+                btBox.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+                btBox.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (busyBluetooth) return;
+                    ToggleBluetooth(!btOn);
+                };
+                BluetoothRowElement = btBox;
+                rows.Children.Add(btBox);
+            }
+
+            if (adapters.Count == 0 && !showBt)
             {
                 var emptyBox = new Border
                 {
@@ -2083,6 +2252,31 @@ namespace NiHubNative
             RecomputeNetworkHeight();
         }
 
+        void ToggleBluetooth(bool targetEnabled)
+        {
+            lastError = "";
+            busyBluetooth = true;
+            lastAdaptersSig = "";
+            ApplyAdapters(lastAdapters);
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = NativeSystem.SetBluetoothEnabled(targetEnabled, out err);
+                if (ok) System.Threading.Thread.Sleep(350);
+                NativeSystem.InvalidateBluetoothCache();
+                var freshBt = NativeSystem.GetBluetoothStatus();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    busyBluetooth = false;
+                    lastBluetooth = freshBt;
+                    lastError = ok ? "" : (String.IsNullOrEmpty(err) ? L10n.T("تغییر وضعیت بلوتوث ناموفق بود", "Failed to toggle Bluetooth") : err);
+                    lastAdaptersSig = "";
+                    ApplyAdapters(lastAdapters);
+                }));
+            });
+        }
+
         void ToggleAdapter(string name, bool targetEnabled)
         {
             lastError = "";
@@ -2155,6 +2349,7 @@ namespace NiHubNative
 
             // 1. نمایش (فیلتر آداپتورها)
             var sFil = GadgetAssets.SettingsSection(L10n.T("نمایش", "Show"));
+            sFil.Children.Add(GadgetAssets.SettingsToggle(L10n.T("بلوتوث", "Bluetooth"), FilterBluetooth, delegate(bool v) { Opts["f_bt"] = v ? "1" : "0"; ScheduleSave(); lastAdaptersSig = ""; ApplyAdapters(lastAdapters); }));
             sFil.Children.Add(GadgetAssets.SettingsToggle(L10n.T("وای‌فای", "Wi-Fi"), FilterWifi, delegate(bool v) { Opts["f_wifi"] = v ? "1" : "0"; ScheduleSave(); lastAdaptersSig = ""; ApplyAdapters(lastAdapters); }));
             sFil.Children.Add(GadgetAssets.SettingsToggle(L10n.T("اترنت", "Ethernet"), FilterEth, delegate(bool v) { Opts["f_eth"] = v ? "1" : "0"; ScheduleSave(); lastAdaptersSig = ""; ApplyAdapters(lastAdapters); }));
             sFil.Children.Add(GadgetAssets.SettingsToggle(L10n.T("تونل / VPN", "Tunnel / VPN"), FilterTunnel, delegate(bool v) { Opts["f_tunnel"] = v ? "1" : "0"; ScheduleSave(); lastAdaptersSig = ""; ApplyAdapters(lastAdapters); }));

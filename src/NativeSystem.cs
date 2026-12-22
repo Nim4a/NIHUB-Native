@@ -72,11 +72,19 @@ namespace NiHubNative
     public sealed class NetAdapterInfo
     {
         public string Name;
-        public string Kind;   // "wifi", "eth", "tunnel"
+        public string Kind;   // "wifi", "eth", "tunnel", "bluetooth"
         public bool AdminEnabled;
         public bool Up;
         public int Signal;    // -1 if N/A, 0..100 for Wi-Fi
         public string IPv4;
+    }
+
+    public sealed class BluetoothStatusInfo
+    {
+        public bool Present;
+        public bool Enabled;
+        public string ConnectedName;
+        public int ConnectedCount;
     }
 
     public sealed class NativeSystem
@@ -613,6 +621,262 @@ namespace NiHubNative
         {
             string err;
             return SetAdapterEnabled(name, enable, out err);
+        }
+
+        // ---- Bluetooth Radio status + instant toggle (WinRT Radio via reflection, zero WinMD build dep; bthprops.cpl for connected devices) ----
+        [StructLayout(LayoutKind.Sequential)]
+        struct BluetoothFindRadioParams { public uint dwSize; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BluetoothDeviceSearchParams
+        {
+            public uint dwSize;
+            [MarshalAs(UnmanagedType.Bool)] public bool fReturnAuthenticated;
+            [MarshalAs(UnmanagedType.Bool)] public bool fReturnRemembered;
+            [MarshalAs(UnmanagedType.Bool)] public bool fReturnUnknown;
+            [MarshalAs(UnmanagedType.Bool)] public bool fReturnConnected;
+            [MarshalAs(UnmanagedType.Bool)] public bool fIssueInquiry;
+            public byte cTimeoutMultiplier;
+            public IntPtr hRadio;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SystemTimeBt
+        {
+            public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct BluetoothDeviceInfo
+        {
+            public uint dwSize;
+            public ulong Address;
+            public uint ulClassofDevice;
+            [MarshalAs(UnmanagedType.Bool)] public bool fConnected;
+            [MarshalAs(UnmanagedType.Bool)] public bool fRemembered;
+            [MarshalAs(UnmanagedType.Bool)] public bool fAuthenticated;
+            public SystemTimeBt stLastSeen;
+            public SystemTimeBt stLastUsed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
+            public string szName;
+        }
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        static extern IntPtr BluetoothFindFirstRadio(ref BluetoothFindRadioParams pbtfrp, out IntPtr phRadio);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool BluetoothFindRadioClose(IntPtr hFind);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        static extern IntPtr BluetoothFindFirstDevice(ref BluetoothDeviceSearchParams pbtsp, ref BluetoothDeviceInfo pbtdi);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool BluetoothFindNextDevice(IntPtr hFind, ref BluetoothDeviceInfo pbtdi);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool BluetoothFindDeviceClose(IntPtr hFind);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        static readonly object BtCacheLock = new object();
+        static DateTime btCacheUtc = DateTime.MinValue;
+        static BluetoothStatusInfo cachedBtStatus = null;
+
+        public static void InvalidateBluetoothCache()
+        {
+            lock (BtCacheLock) { btCacheUtc = DateTime.MinValue; cachedBtStatus = null; }
+        }
+
+        static object AwaitWinRt(System.Reflection.MethodInfo method, object target, object[] args, int timeoutMs)
+        {
+            if (method == null) return null;
+            object op = method.Invoke(target, args);
+            if (op == null) return null;
+            Type retIf = method.ReturnType;
+            System.Reflection.PropertyInfo pStatus = null;
+            foreach (Type it in retIf.GetInterfaces())
+            {
+                pStatus = it.GetProperty("Status");
+                if (pStatus != null) break;
+            }
+            int waited = 0;
+            while (waited < timeoutMs && pStatus != null)
+            {
+                object st = pStatus.GetValue(op, null);
+                if (st == null || !String.Equals(st.ToString(), "Started", StringComparison.Ordinal)) break;
+                System.Threading.Thread.Sleep(15);
+                waited += 15;
+            }
+            var mRes = retIf.GetMethod("GetResults");
+            return mRes != null ? mRes.Invoke(op, null) : null;
+        }
+
+        static bool TryQueryBluetoothRadioWinRt(out bool present, out bool enabled)
+        {
+            present = false;
+            enabled = false;
+            try
+            {
+                Type radioType = Type.GetType("Windows.Devices.Radios.Radio, Windows.Devices, ContentType=WindowsRuntime");
+                if (radioType == null) return false;
+                var mGet = radioType.GetMethod("GetRadiosAsync", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                var list = AwaitWinRt(mGet, null, null, 2000) as System.Collections.IEnumerable;
+                if (list == null) return false;
+                var pKind = radioType.GetProperty("Kind");
+                var pState = radioType.GetProperty("State");
+                foreach (object r in list)
+                {
+                    if (r == null) continue;
+                    string kind = Convert.ToString(pKind.GetValue(r, null));
+                    if (!String.Equals(kind, "Bluetooth", StringComparison.OrdinalIgnoreCase)) continue;
+                    present = true;
+                    string st = Convert.ToString(pState.GetValue(r, null));
+                    if (String.Equals(st, "On", StringComparison.OrdinalIgnoreCase)) enabled = true;
+                    return true;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static void QueryConnectedBluetoothDevices(out string firstName, out int count)
+        {
+            firstName = "";
+            count = 0;
+            try
+            {
+                var dp = new BluetoothDeviceSearchParams
+                {
+                    dwSize = (uint)Marshal.SizeOf(typeof(BluetoothDeviceSearchParams)),
+                    fReturnAuthenticated = true,
+                    fReturnRemembered = true,
+                    fReturnConnected = true,
+                    fReturnUnknown = false,
+                    fIssueInquiry = false,
+                    cTimeoutMultiplier = 0,
+                    hRadio = IntPtr.Zero
+                };
+                var di = new BluetoothDeviceInfo { dwSize = (uint)Marshal.SizeOf(typeof(BluetoothDeviceInfo)) };
+                IntPtr hFind = BluetoothFindFirstDevice(ref dp, ref di);
+                if (hFind == IntPtr.Zero) return;
+                try
+                {
+                    do
+                    {
+                        if (!di.fConnected) continue;
+                        count++;
+                        if (String.IsNullOrEmpty(firstName) && !String.IsNullOrEmpty(di.szName))
+                            firstName = di.szName.Trim();
+                    } while (BluetoothFindNextDevice(hFind, ref di));
+                }
+                finally { BluetoothFindDeviceClose(hFind); }
+            }
+            catch { }
+        }
+
+        public static BluetoothStatusInfo GetBluetoothStatus()
+        {
+            lock (BtCacheLock)
+            {
+                if (cachedBtStatus != null && (DateTime.UtcNow - btCacheUtc).TotalSeconds < 2.0)
+                    return cachedBtStatus;
+            }
+
+            bool present = false;
+            bool enabled = false;
+            if (!TryQueryBluetoothRadioWinRt(out present, out enabled))
+            {
+                try
+                {
+                    var rp = new BluetoothFindRadioParams { dwSize = (uint)Marshal.SizeOf(typeof(BluetoothFindRadioParams)) };
+                    IntPtr hRadio;
+                    IntPtr hFind = BluetoothFindFirstRadio(ref rp, out hRadio);
+                    if (hFind != IntPtr.Zero)
+                    {
+                        present = true;
+                        enabled = true;
+                        if (hRadio != IntPtr.Zero) CloseHandle(hRadio);
+                        BluetoothFindRadioClose(hFind);
+                    }
+                }
+                catch { }
+            }
+
+            string connName = "";
+            int connCount = 0;
+            if (present && enabled)
+                QueryConnectedBluetoothDevices(out connName, out connCount);
+
+            var info = new BluetoothStatusInfo
+            {
+                Present = present,
+                Enabled = enabled,
+                ConnectedName = connName,
+                ConnectedCount = connCount
+            };
+            lock (BtCacheLock)
+            {
+                cachedBtStatus = info;
+                btCacheUtc = DateTime.UtcNow;
+            }
+            return info;
+        }
+
+        public static bool SetBluetoothEnabled(bool enable, out string error)
+        {
+            error = "";
+            InvalidateBluetoothCache();
+            try
+            {
+                Type radioType = Type.GetType("Windows.Devices.Radios.Radio, Windows.Devices, ContentType=WindowsRuntime");
+                Type stateType = Type.GetType("Windows.Devices.Radios.RadioState, Windows.Devices, ContentType=WindowsRuntime");
+                if (radioType == null || stateType == null)
+                {
+                    error = L10n.T("رابط کنترل بلوتوث ویندوز در دسترس نیست", "Windows Bluetooth radio API unavailable");
+                    return false;
+                }
+                var mReq = radioType.GetMethod("RequestAccessAsync", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                object acc = AwaitWinRt(mReq, null, null, 2500);
+                if (acc != null && !String.Equals(acc.ToString(), "Allowed", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = L10n.T("دسترسی تغییر وضعیت بلوتوث مجاز نیست (" + acc + ")", "Bluetooth radio access denied (" + acc + ")");
+                    return false;
+                }
+                var mGet = radioType.GetMethod("GetRadiosAsync", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                var list = AwaitWinRt(mGet, null, null, 2500) as System.Collections.IEnumerable;
+                if (list == null)
+                {
+                    error = L10n.T("رادیوی بلوتوث پیدا نشد", "No Bluetooth radio found");
+                    return false;
+                }
+                var pKind = radioType.GetProperty("Kind");
+                var mSet = radioType.GetMethod("SetStateAsync", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                object targetState = Enum.Parse(stateType, enable ? "On" : "Off");
+                foreach (object r in list)
+                {
+                    if (r == null) continue;
+                    string kind = Convert.ToString(pKind.GetValue(r, null));
+                    if (!String.Equals(kind, "Bluetooth", StringComparison.OrdinalIgnoreCase)) continue;
+                    object res = AwaitWinRt(mSet, r, new object[] { targetState }, 4000);
+                    InvalidateBluetoothCache();
+                    if (res != null && String.Equals(res.ToString(), "Allowed", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                    error = L10n.T("تغییر وضعیت بلوتوث ناموفق بود (" + Convert.ToString(res) + ")", "Bluetooth toggle failed (" + Convert.ToString(res) + ")");
+                    return false;
+                }
+                error = L10n.T("آداپتور بلوتوث پیدا نشد", "No Bluetooth adapter found");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                return false;
+            }
         }
 
         public static bool SetAdapterEnabled(string name, bool enable, out string error)

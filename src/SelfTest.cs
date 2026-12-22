@@ -298,6 +298,40 @@ namespace NiHubNative
             Check("network-no-scroll", netW != null && !HasVisualDescendant<ScrollViewer>(netW));
             bool netClean = netW != null && !ContainsText(netW, "وصل") && !ContainsText(netW, "خاموش");
             Check("network-no-status-words", netClean);
+            var btStatus = NativeSystem.GetBluetoothStatus();
+            bool btTopOk = false;
+            bool btOffVisibleOk = false;
+            if (netW != null && btStatus != null)
+            {
+                if (btStatus.Present)
+                {
+                    btTopOk = netW.BluetoothRowElement != null
+                        && netW.RowsContainer != null
+                        && netW.RowsContainer.Children.Count > 0
+                        && ReferenceEquals(netW.RowsContainer.Children[0], netW.BluetoothRowElement)
+                        && !NativeWidget.IsDragSurface(netW.BluetoothRowElement);
+                    // Also verify turning Bluetooth OFF still keeps the row at index 0 even when FilterOff is off
+                    var savedBt = btStatus;
+                    netW.ApplyBluetoothForTest(new BluetoothStatusInfo { Present = true, Enabled = false, ConnectedName = "", ConnectedCount = 0 });
+                    btOffVisibleOk = netW.BluetoothRowElement != null
+                        && netW.RowsContainer.Children.Count > 0
+                        && ReferenceEquals(netW.RowsContainer.Children[0], netW.BluetoothRowElement);
+                    netW.ApplyBluetoothForTest(savedBt);
+                }
+                else
+                {
+                    // Even on a machine without Bluetooth hardware, injected status must place Bluetooth row on top
+                    netW.ApplyBluetoothForTest(new BluetoothStatusInfo { Present = true, Enabled = true, ConnectedName = "TestBT", ConnectedCount = 1 });
+                    btTopOk = netW.BluetoothRowElement != null
+                        && netW.RowsContainer != null
+                        && netW.RowsContainer.Children.Count > 0
+                        && ReferenceEquals(netW.RowsContainer.Children[0], netW.BluetoothRowElement);
+                    netW.ApplyBluetoothForTest(new BluetoothStatusInfo { Present = true, Enabled = false, ConnectedName = "", ConnectedCount = 0 });
+                    btOffVisibleOk = netW.BluetoothRowElement != null && ReferenceEquals(netW.RowsContainer.Children[0], netW.BluetoothRowElement);
+                    netW.ApplyBluetoothForTest(btStatus);
+                }
+            }
+            Check("network-bluetooth-top", btTopOk && btOffVisibleOk);
             if (netW != null)
             {
                 var netSetStack = new StackPanel { Margin = new Thickness(14) };
