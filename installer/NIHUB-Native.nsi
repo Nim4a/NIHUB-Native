@@ -19,7 +19,7 @@ SetCompressor /SOLID lzma
 !define APP_REG_KEY "Software\${APP_NAME}"
 
 !ifndef VERSION
-  !define VERSION "1.1.0"
+  !define VERSION "1.1.1"
 !endif
 !ifndef STAGE
   !define STAGE "${__FILEDIR__}\stage"
@@ -37,7 +37,7 @@ RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
 
-VIProductVersion "1.1.0.0"
+VIProductVersion "1.1.1.0"
 VIAddVersionKey "ProductName"     "${APP_NAME}"
 VIAddVersionKey "FileDescription" "NIHUB Native Setup"
 VIAddVersionKey "CompanyName"     "${APP_PUB}"
@@ -90,7 +90,25 @@ Section "NIHUB Native (اجباری)" SEC_MAIN
 
   ; Clean previous binary/assets & stale registry entries (preserve user's data/ folder)
   DeleteRegKey HKCU "${UNINST_KEY}"
+  Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\${APP_EXE}"
+  ; A still-running (or elevated) instance locks the exe: Windows refuses Delete but ALLOWS Rename on
+  ; the same volume, so move the locked binary aside, schedule it for deletion on reboot and keep
+  ; installing. Without this the installer aborts with "Error opening file for writing".
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+    Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\${APP_EXE}.old"
+    Delete /REBOOTOK "$INSTDIR\${APP_EXE}.old"
+  ${EndIf}
+  Delete "$INSTDIR\LibreHardwareMonitorLib.dll"
+  ${If} ${FileExists} "$INSTDIR\LibreHardwareMonitorLib.dll"
+    Rename "$INSTDIR\LibreHardwareMonitorLib.dll" "$INSTDIR\LibreHardwareMonitorLib.dll.old"
+    Delete /REBOOTOK "$INSTDIR\LibreHardwareMonitorLib.dll.old"
+  ${EndIf}
+  Delete "$INSTDIR\HidSharp.dll"
+  ${If} ${FileExists} "$INSTDIR\HidSharp.dll"
+    Rename "$INSTDIR\HidSharp.dll" "$INSTDIR\HidSharp.dll.old"
+    Delete /REBOOTOK "$INSTDIR\HidSharp.dll.old"
+  ${EndIf}
   Delete "$INSTDIR\hub.ico"
   Delete "$INSTDIR\hub.png"
   Delete "$INSTDIR\LICENSE"
@@ -101,6 +119,8 @@ Section "NIHUB Native (اجباری)" SEC_MAIN
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File "${STAGE}\${APP_EXE}"
+  File "${STAGE}\LibreHardwareMonitorLib.dll"
+  File "${STAGE}\HidSharp.dll"
   File "${STAGE}\hub.ico"
   File "${STAGE}\hub.png"
   File "${STAGE}\LICENSE"
@@ -148,7 +168,7 @@ Section /o "اجرای خودکار با ویندوز (در سینی سیستم)
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_MAIN} "موتور بومی WPF و هر ۲۶ ویجت دسکتاپ (بدون نیاز به WebView2)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_MAIN} "موتور بومی WPF و هر ۲۷ ویجت دسکتاپ (بدون نیاز به WebView2)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_SM}   "میان‌بر اجرا و حذف در منوی شروع."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESK} "میان‌بر مستقیم روی دسکتاپ."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_RUN}  "NIHUB Native هنگام ورود به ویندوز بی‌صدا در سینی سیستم اجرا شود."
@@ -163,6 +183,8 @@ Section "Uninstall"
   Sleep 300
 
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\LibreHardwareMonitorLib.dll"
+  Delete "$INSTDIR\HidSharp.dll"
   Delete "$INSTDIR\uninst.exe"
   Delete "$INSTDIR\hub.ico"
   Delete "$INSTDIR\hub.png"
