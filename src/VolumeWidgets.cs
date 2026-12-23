@@ -476,7 +476,7 @@ namespace NiHubNative
             menu.IsOpen = true;
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -1346,7 +1346,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -1716,7 +1716,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -321,14 +321,66 @@ namespace NiHubNative
         long prevRx, prevTx;
         DateTime prevNetUtc;
 
-        public double[] SamplePerCore()
+        [DllImport("iphlpapi.dll")]
+        static extern uint GetIfTable2(out IntPtr table);
+        [DllImport("iphlpapi.dll")]
+        static extern void FreeMibTable(IntPtr table);
+
+        /// <summary>Field offsets from MIB_IF_ROW2 (netioapi.h); a table row is 1352 bytes, rows start at +8.</summary>
+        [StructLayout(LayoutKind.Explicit)]
+        struct MibIfRow2
         {
-            int count = Math.Max(1, Environment.ProcessorCount);
-            int itemSize = Marshal.SizeOf(typeof(SystemProcessorPerformanceInformation));
-            int bufSize = itemSize * count;
-            IntPtr buffer = Marshal.AllocHGlobal(bufSize);
+            [FieldOffset(1128)] public uint Type;
+            [FieldOffset(1152)] public byte Flags;
+            [FieldOffset(1156)] public uint OperStatus;
+            [FieldOffset(1208)] public ulong InOctets;
+            [FieldOffset(1256)] public ulong OutOctets;
+        }
+        const int MibIfRow2Size = 1352;
+
+        /// <summary>
+        /// Sums received/sent octets over every Up, non-loopback, non-filter interface straight from the
+        /// IP Helper MIB table. .NET's NetworkInterface.GetAllNetworkInterfaces() costs 100-150 ms CPU per
+        /// call on this box; this path is ~0.1 ms and feeds the monitor's 1 s network rate.
+        /// Rows flagged FilterInterface (WFP/QoS/Npcap shims) duplicate their parent adapter's counters,
+        /// so they are skipped; octets are 64-bit, no wrapping.
+        /// </summary>
+        void ReadIfTableOctets(ref long rx, ref long tx)
+        {
+            IntPtr table;
+            if (GetIfTable2(out table) != 0 || table == IntPtr.Zero) return;
             try
             {
+                int rows = Marshal.ReadInt32(table);
+                long baseAddr = table.ToInt64() + 8;
+                long sumIn = 0, sumOut = 0;
+                for (int i = 0; i < rows; i++)
+                {
+                    var row = (MibIfRow2)Marshal.PtrToStructure(new IntPtr(baseAddr + (long)i * MibIfRow2Size), typeof(MibIfRow2));
+                    if ((row.Flags & 0x02) != 0) continue;      // FilterInterface -> duplicate of parent adapter
+                    if (row.OperStatus != 1) continue;          // IfOperStatusUp
+                    if (row.Type == 24) continue;               // IF_TYPE_SOFTWARE_LOOPBACK
+                    unchecked
+                    {
+                        sumIn += (long)row.InOctets;
+                        sumOut += (long)row.OutOctets;
+                    }
+                }
+                rx = sumIn;
+                tx = sumOut;
+            }
+            finally { FreeMibTable(table); }
+        }
+
+        public double[] SamplePerCore()
+        {
+            int count = Environment.ProcessorCount;
+            int itemSize = Marshal.SizeOf(typeof(SystemProcessorPerformanceInformation));
+            int bufSize = count * itemSize;
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                buffer = Marshal.AllocHGlobal(bufSize);
                 int returned;
                 int status = NtQuerySystemInformation(SystemProcessorPerformanceInformationClass, buffer, bufSize, out returned);
                 if (status != 0 || returned < itemSize) return null;
@@ -356,7 +408,7 @@ namespace NiHubNative
                 return hadPrev ? result : null;
             }
             catch (Exception) { return null; }
-            finally { Marshal.FreeHGlobal(buffer); }
+            finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
         }
 
         public MachineSample Sample() { return Sample(true); }
@@ -396,13 +448,7 @@ namespace NiHubNative
                 try
                 {
                     long rx = 0, tx = 0;
-                    foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-                    {
-                        if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                        var stats = ni.GetIPv4Statistics();
-                        rx += stats.BytesReceived;
-                        tx += stats.BytesSent;
-                    }
+                    ReadIfTableOctets(ref rx, ref tx);
                     DateTime now = DateTime.UtcNow;
                     if (prevNetUtc != DateTime.MinValue)
                     {
@@ -420,6 +466,61 @@ namespace NiHubNative
                 catch { }
             }
             return sample;
+        }
+
+        // ---- NIC metadata cache: NetworkInterface enumeration is expensive (100-150 ms), so the
+        //      description/type/IPv4 lookup used by the Networks widget is cached for 45 s ----
+        sealed class NicMeta
+        {
+            public string Name, Desc, IPv4;
+            public NetworkInterfaceType Type;
+            public bool Up;
+        }
+        static readonly object NicCacheLock = new object();
+        static List<NicMeta> nicMetas;
+        static DateTime nicMetasUtc = DateTime.MinValue;
+
+        internal static void InvalidateNicCache()
+        {
+            lock (NicCacheLock) { nicMetas = null; }
+        }
+
+        static List<NicMeta> GetNicMetas()
+        {
+            lock (NicCacheLock)
+            {
+                if (nicMetas != null && (DateTime.UtcNow - nicMetasUtc).TotalSeconds < 45) return nicMetas;
+                var list = new List<NicMeta>();
+                try
+                {
+                    foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                        string n = ni.Name ?? "";
+                        if (n.Length == 0) continue;
+                        var m = new NicMeta
+                        {
+                            Name = n,
+                            Desc = (ni.Description ?? "").ToLowerInvariant(),
+                            Type = ni.NetworkInterfaceType,
+                            Up = ni.OperationalStatus == OperationalStatus.Up
+                        };
+                        try
+                        {
+                            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                            {
+                                if (ua.Address.AddressFamily == AddressFamily.InterNetwork) { m.IPv4 = ua.Address.ToString(); break; }
+                            }
+                        }
+                        catch { }
+                        list.Add(m);
+                    }
+                }
+                catch { }
+                nicMetas = list;
+                nicMetasUtc = DateTime.UtcNow;
+                return nicMetas;
+            }
         }
 
         public static string CpuBrandName()
@@ -445,7 +546,7 @@ namespace NiHubNative
         {
             lock (NetshCacheLock)
             {
-                if ((DateTime.UtcNow - netshCacheUtc).TotalSeconds < 2.5 && !String.IsNullOrEmpty(cachedNetshIf))
+                if ((DateTime.UtcNow - netshCacheUtc).TotalSeconds < 10.0 && !String.IsNullOrEmpty(cachedNetshIf))
                 {
                     netshIf = cachedNetshIf;
                     wifiSignals = cachedWifiSignals;
@@ -480,30 +581,12 @@ namespace NiHubNative
             var ipByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var descByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var typeByName = new Dictionary<string, NetworkInterfaceType>(StringComparer.OrdinalIgnoreCase);
-            try
+            foreach (NicMeta nm in GetNicMetas())
             {
-                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                    string n = ni.Name ?? "";
-                    if (String.IsNullOrEmpty(n)) continue;
-                    descByName[n] = (ni.Description ?? "").ToLowerInvariant();
-                    typeByName[n] = ni.NetworkInterfaceType;
-                    try
-                    {
-                        foreach (var ua in ni.GetIPProperties().UnicastAddresses)
-                        {
-                            if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                            {
-                                ipByName[n] = ua.Address.ToString();
-                                break;
-                            }
-                        }
-                    }
-                    catch { }
-                }
+                descByName[nm.Name] = nm.Desc;
+                typeByName[nm.Name] = nm.Type;
+                if (!String.IsNullOrEmpty(nm.IPv4)) ipByName[nm.Name] = nm.IPv4;
             }
-            catch { }
 
             // Primary source of truth: exact `netsh interface show interface` table (matches gadget-hub/src/win.rs!)
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -569,19 +652,18 @@ namespace NiHubNative
             {
                 try
                 {
-                    foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                    foreach (NicMeta nm in GetNicMetas())
                     {
-                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                        string desc = (ni.Description ?? "").ToLowerInvariant();
-                        string name = ni.Name ?? "";
+                        string desc = nm.Desc;
+                        string name = nm.Name;
                         if (desc.Contains("pseudo") || desc.Contains("kernel debug") || desc.Contains("teredo") || desc.Contains("isatap")) continue;
-                        string kind = (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 || name.IndexOf("wi-fi", StringComparison.OrdinalIgnoreCase) >= 0)
+                        string kind = (nm.Type == NetworkInterfaceType.Wireless80211 || name.IndexOf("wi-fi", StringComparison.OrdinalIgnoreCase) >= 0)
                             ? "wifi"
-                            : (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel || desc.Contains("tun") || desc.Contains("vpn") || desc.Contains("tap") ? "tunnel" : "eth");
+                            : (nm.Type == NetworkInterfaceType.Tunnel || desc.Contains("tun") || desc.Contains("vpn") || desc.Contains("tap") ? "tunnel" : "eth");
                         string ip;
                         ipByName.TryGetValue(name, out ip);
                         int sig = -1; int s; if (wifiSignals.TryGetValue(name, out s)) sig = s;
-                        result.Add(new NetAdapterInfo { Name = name, Kind = kind, AdminEnabled = true, Up = ni.OperationalStatus == OperationalStatus.Up, Signal = sig, IPv4 = ip ?? "" });
+                        result.Add(new NetAdapterInfo { Name = name, Kind = kind, AdminEnabled = true, Up = nm.Up, Signal = sig, IPv4 = ip ?? "" });
                     }
                 }
                 catch { }

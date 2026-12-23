@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -177,7 +177,9 @@ namespace NiHubNative
                 new MonitorOffWidget(source),
                 new FlipClipWidget(source),
                 new RetroClipWidget(source),
-                new DockWidget(source)
+                new BraunClockWidget(source),
+                new DockWidget(source),
+                new TopologyWidget(source)
             };
         }
 

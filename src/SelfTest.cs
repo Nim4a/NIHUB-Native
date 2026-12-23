@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -196,7 +196,7 @@ namespace NiHubNative
             var finalStore = new NativeStore(testData);
             ClipboardHub.Initialize(finalStore);
             var widgets = NativeApp.CreateWidgets(finalStore);
-            Check("catalog-time", widgets.Length == 26 && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi"));
+            Check("catalog-time", widgets.Length == 28 && widgets.Any(w => w.Id == "braunclock") && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi"));
 
             var layoutStore = new NativeStore(Path.Combine(outputDirectory, "layout-" + Guid.NewGuid().ToString("N")));
             var layoutWidgets = NativeApp.CreateWidgets(layoutStore);
@@ -216,6 +216,7 @@ namespace NiHubNative
             bool cyberThemeOk = false;
             bool flipFlapOk = false;
             bool topFiveOk = false;
+            bool braunAssetsOk = false;
             foreach (NativeWidget widget in widgets)
             {
                 TraceStep("init " + widget.Id);
@@ -239,6 +240,15 @@ namespace NiHubNative
                     flipFlapOk = finalStore.Data.OptionsFor("flipclock")["body"] == "graphite"
                         && finalStore.Data.OptionsFor("flipclock")["panel"] == "charcoal";
                     flip.ApplyPalette("cream", "sage");
+                }
+                var braun = widget as BraunClockWidget;
+                if (braun != null)
+                {
+                    braunAssetsOk = braun.FaceImage != null && braun.FaceImage.Source != null
+                        && braun.HourImage != null && braun.HourImage.Source != null
+                        && braun.MinuteImage != null && braun.MinuteImage.Source != null;
+                    if (braun.SecondRotTransform != null && (Math.Abs(braun.SecondRotTransform.CenterX - 98.0) > 0.01 || Math.Abs(braun.SecondRotTransform.CenterY - 98.0) > 0.01))
+                        TraceStep("braun second-hand pivot is off-centre");
                 }
                 var top5 = widget as TopFiveWidget;
                 if (top5 != null)
@@ -275,6 +285,18 @@ namespace NiHubNative
                 && dualCal.TopSeparatorElement != null && dualCal.TopSeparatorElement.Text == "·"
                 && dualCal.ShamsiTagElement != null && dualCal.ShamsiTagElement.Text == "شمسی"
                 && dualCal.GregorianTagElement != null && dualCal.GregorianTagElement.Text == "میلادی");
+            bool dualEdgeLeftOk = false;
+            if (dualCal != null && dualCal.ShamsiEdgeElement != null && dualCal.ShamsiHalfElement != null)
+            {
+                // The Shamsi (green) accent strip must sit on the box's visual LEFT edge
+                var edgePos = dualCal.ShamsiEdgeElement.TranslatePoint(new Point(0, 0), dualCal.ShamsiHalfElement);
+                // TranslatePoint reports the mirrored (RTL) local X, so convert to visual X first
+                double halfW = dualCal.ShamsiHalfElement.ActualWidth;
+                double visualX = halfW - edgePos.X - dualCal.ShamsiEdgeElement.ActualWidth;
+                dualEdgeLeftOk = visualX < halfW / 2.0;
+                TraceStep("dualcalendar edge x=" + edgePos.X.ToString("0.0") + " halfW=" + dualCal.ShamsiHalfElement.ActualWidth.ToString("0.0"));
+            }
+            Check("dualcalendar-shamsi-edge-left", dualEdgeLeftOk);
             var waveVol = widgets.OfType<WaveWidget>().FirstOrDefault();
             bool waveHeaderOrderOk = false;
             if (waveVol != null && waveVol.PercentElement != null && waveVol.MuteButtonElement != null)
@@ -284,6 +306,14 @@ namespace NiHubNative
                 waveHeaderOrderOk = pPct.X < pMut.X; // % on far left, mute button immediately to its right (exact WaveVolume.gadget)
             }
             Check("wavevolume-header-order", waveHeaderOrderOk);
+            var topo = widgets.OfType<TopologyWidget>().FirstOrDefault();
+            bool topoOk = topo != null
+                && topo.HeaderElement != null && topo.HeaderElement.Text == "NETWORK//TOPOLOGY"
+                && topo.CaptionElement != null && topo.CaptionElement.Text.Contains("شبکه خانگی")
+                && topo.MeshCanvas != null && topo.PillCount == 10 && topo.MeshLineCount == 45
+                && File.Exists(Path.Combine(outputDirectory, "nettopology.png"));
+            TraceStep("topology pills=" + (topo != null ? topo.PillCount : -1) + " edges=" + (topo != null ? topo.MeshLineCount : -1));
+            Check("nettopology-card", topoOk);
             if (dualCal != null)
             {
                 dualCal.Position.X = 5200;
@@ -332,6 +362,63 @@ namespace NiHubNative
                 }
             }
             Check("network-bluetooth-top", btTopOk && btOffVisibleOk);
+            bool netFit115 = false;
+            string netFitDiag = "";
+            if (netW != null)
+            {
+                // Regression: at the live 115% font scale the card must fit EVERY visible row (no bottom cut)
+                finalStore.Data.WidgetFontScale = 115;
+                foreach (var w in widgets) w.ApplyGlobalFontScale();
+                netW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                netW.UpdateLayout();
+                int rowN = netW.RowsContainer.Children.Count;
+                var lastRow = rowN > 0 ? (FrameworkElement)netW.RowsContainer.Children[rowN - 1] : null;
+                double lastBottom = lastRow != null ? lastRow.TranslatePoint(new Point(lastRow.ActualWidth, lastRow.ActualHeight), netW).Y : 0;
+                var panelBottom = netW.RowsContainer.TranslatePoint(new Point(netW.RowsContainer.ActualWidth, netW.RowsContainer.ActualHeight), netW).Y;
+                netFitDiag = "115: actualH=" + netW.ActualHeight.ToString("0.0")
+                    + " rows=" + rowN + " lastRowBottom=" + lastBottom.ToString("0.0")
+                    + " panelBottom=" + panelBottom.ToString("0.0");
+                // Height must follow the content, at 100% AND at a reduced widget scale (live bug: 81% cut the last row)
+                bool fit100 = rowN > 0 && netW.ActualHeight >= panelBottom - 0.5 && lastBottom <= netW.ActualHeight - 0.5;
+                netW.SetScalePercent(81);
+                netW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                netW.UpdateLayout();
+                var panelBottom81 = netW.RowsContainer.TranslatePoint(new Point(netW.RowsContainer.ActualWidth, netW.RowsContainer.ActualHeight), netW).Y;
+                var lastRow81 = rowN > 0 ? (FrameworkElement)netW.RowsContainer.Children[rowN - 1] : null;
+                double lastBottom81 = lastRow81 != null ? lastRow81.TranslatePoint(new Point(lastRow81.ActualWidth, lastRow81.ActualHeight), netW).Y : 0;
+                bool fit81 = rowN > 0 && netW.ActualHeight >= panelBottom81 - 0.5 && lastBottom81 <= netW.ActualHeight - 0.5;
+                TraceStep("network-fit " + netFitDiag + " | 81%: actualH=" + netW.ActualHeight.ToString("0.0") + " lastRowBottom=" + lastBottom81.ToString("0.0") + " panelBottom=" + panelBottom81.ToString("0.0"));
+                Capture(netW, Path.Combine(outputDirectory, "network-font115.png"));
+                netW.SetScalePercent(100);
+                netW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                netW.UpdateLayout();
+                netFit115 = fit100 && fit81;
+                finalStore.Data.WidgetFontScale = 100;
+                foreach (var w in widgets) w.ApplyGlobalFontScale();
+                netW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                netW.UpdateLayout();
+            }
+            {
+                // Every widget settings dialog gets the shared Size slider (idempotent, binds to Position.Scale)
+                var szClock = widgets.FirstOrDefault(w => w.Id == "clock");
+                var szPanel = new StackPanel();
+                bool szOk = false;
+                if (szClock != null)
+                {
+                    GadgetAssets.SizeSettingsTarget = szClock;
+                    GadgetAssets.AppendSizeSection(szPanel);
+                    GadgetAssets.AppendSizeSection(szPanel);   // must not duplicate on rebuild
+                    GadgetAssets.SizeSettingsTarget = null;
+                    szOk = szPanel.Children.Count == 1 && ContainsText(szPanel, "اندازه");
+                    double before = szClock.Position.Scale <= 0 ? 1.0 : szClock.Position.Scale;
+                    szClock.SetScalePercent(120);
+                    bool szScaled = Math.Abs(szClock.Position.Scale - 1.2) < 0.001 && szClock.Width > 0;
+                    szClock.SetScalePercent((int)Math.Round(before * 100));
+                    szOk = szOk && szScaled;
+                }
+                Check("settings-size-slider-all-widgets", szOk);
+            }
+            Check("network-fits-all-rows-115", netFit115);
             if (netW != null)
             {
                 var netSetStack = new StackPanel { Margin = new Thickness(14) };
@@ -348,6 +435,14 @@ namespace NiHubNative
                 netSetWin.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
                 netSetWin.UpdateLayout();
                 CaptureElement(netSetWin.Content as FrameworkElement, Path.Combine(outputDirectory, "network-settings.png"));
+                var netSetSv = netSetWin.Content as ScrollViewer;
+                if (netSetSv != null)
+                {
+                    netSetSv.ScrollToEnd();
+                    netSetWin.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                    CaptureElement(netSetSv, Path.Combine(outputDirectory, "network-settings-bottom.png"));
+                }
+                Check("network-settings-size-slider", ContainsText(netSetWin.Content as DependencyObject, "اندازه"));
                 netSetWin.Close();
             }
             Check("default-light-mode", !finalStore.Data.DarkMode);
@@ -397,6 +492,41 @@ namespace NiHubNative
                 top5W.ApplySkin();
             }
             Check("topfive-bg-only-opacity", top5BgOnly);
+            bool top5HotOk = false;
+            if (top5W != null)
+            {
+                // Usage-heavy rows must turn red: CPU >= 50% and RAM >= 1 GiB
+                top5W.ApplyRowsForTest(false, new[] { "hot.exe", "idle.exe" }, new double[] { 72, 4 });
+                bool hotCpu = top5W.RowIsHot(0) && !top5W.RowIsHot(1);
+                top5W.ApplyRowsForTest(true, new[] { "big.exe", "small.exe" }, new double[] { 2048, 100 });
+                bool hotMem = top5W.RowIsHot(0) && !top5W.RowIsHot(1);
+                top5W.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                top5W.UpdateLayout();
+                Capture(top5W, Path.Combine(outputDirectory, "topfive10-hot.png"));
+                top5HotOk = hotCpu && hotMem;
+                top5W.Refresh();
+            }
+            Check("topfive-hot-row-red", top5HotOk);
+            bool braunSecOk = false;
+            {
+                var bw = widgets.FirstOrDefault(w => w.Id == "braunclock") as BraunClockWidget;
+                if (bw != null)
+                {
+                    bw.Opts["sec"] = "1";
+                    bw.ApplySkin();
+                    bw.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                    bw.UpdateLayout();
+                    bw.SetSecondForTest(270);
+                    bw.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                    bw.UpdateLayout();
+                    Capture(bw, Path.Combine(outputDirectory, "braunclock-second.png"));
+                    braunSecOk = Math.Abs(bw.SecondRotTransform.CenterX - 98.0) < 0.01 && Math.Abs(bw.SecondRotTransform.CenterY - 98.0) < 0.01 && bw.SecondRotTransform.Angle == 270.0;
+                    bw.Opts["sec"] = "0";
+                    bw.ApplySkin();
+                }
+            }
+            Check("braunclock-second-pivot", braunSecOk);
+            Check("braunclock-assets", braunAssetsOk);
 
             var asr = widgets.OfType<AutoShutdownWidget>().FirstOrDefault();
             var monW = widgets.OfType<MonitorWidget>().FirstOrDefault();
@@ -417,6 +547,34 @@ namespace NiHubNative
                 Capture(monW, Path.Combine(outputDirectory, "monitor-gpu.png"));
                 monOpts["mod_gpu"] = prevGpu;
                 if (mi != null) mi.Invoke(monW, null);
+            }
+            bool monTempOk = false;
+            if (monW != null && monW.TempCardElement != null)
+            {
+                var monOpts = finalStore.Data.OptionsFor("monitor");
+                string prevTemp = monOpts.ContainsKey("mod_temp") ? monOpts["mod_temp"] : "1";
+                monOpts["mod_temp"] = "1";
+                monW.RefreshForTest();
+                monW.RecomputeHeight();
+                bool cpuTemp = monW.SampleTempSyncForTest();
+                monW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                monW.UpdateLayout();
+                string tt = monW.TempValuesText;
+                double tempTop = monW.TempCardElement.TranslatePoint(new Point(0, 0), monW).Y;
+                double netTop = monW.NetCardElement.TranslatePoint(new Point(0, 0), monW).Y;
+                double tempH = monW.TempCardElement.ActualHeight, ramH = monW.RamCardElement.ActualHeight;
+                monW.SetTempForTest(0, 95);
+                string hotHex = monW.TempCellColorHex(0);
+                monW.SetTempForTest(0, 40);
+                string coolHex = monW.TempCellColorHex(0);
+                bool redWhenOver = hotHex == "#FFEF4444" && coolHex == "#FF10B981";
+                TraceStep("monitor temp texts=" + tt + " tempTop=" + tempTop.ToString("0.0") + " netTop=" + netTop.ToString("0.0") + " tempH=" + tempH.ToString("0.0") + " ramH=" + ramH.ToString("0.0") + " hot=" + hotHex + " cool=" + coolHex);
+                monTempOk = cpuTemp && tt.Contains("°") && monW.TempCardElement.Visibility == Visibility.Visible
+                    && tempTop > netTop && Math.Abs(tempH - ramH) <= 4.0 && redWhenOver;
+                Check("monitor-temp-card", monTempOk);
+                Capture(monW, Path.Combine(outputDirectory, "monitor-temp.png"));
+                monOpts["mod_temp"] = prevTemp;
+                monW.RefreshForTest();
             }
             bool asrSetOk = false;
             if (asr != null)
@@ -664,12 +822,20 @@ namespace NiHubNative
                 dualForFont.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
                 Capture(dualForFont, Path.Combine(outputDirectory, "dualcalendar-font130.png"));
             }
+            var topoForFont = widgets.OfType<TopologyWidget>().FirstOrDefault();
+            if (topoForFont != null)
+            {
+                topoForFont.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                Capture(topoForFont, Path.Combine(outputDirectory, "nettopology-font130.png"));
+                TraceStep("topology font130 captionFs=" + topoForFont.CaptionElement.FontSize.ToString("0.00") + " unscaled=" + topoForFont.FontsUnscaledForTest + " w=" + topoForFont.ActualWidth.ToString("0.0"));
+            }
             double mon130H = monForFont != null ? monForFont.Height : 0;
             double dual130H = dualForFont != null ? dualForFont.Height : 0;
             double clockUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));
             double ipUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "ipinfo"));
             double topUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "topfive10"));
             double netUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "network"));
+            Check("nettopology-font130-unscaled", topoForFont != null && topoForFont.FontsUnscaledForTest);
             finalStore.Data.WidgetFontScale = 100;
             foreach (var w in widgets) w.ApplyGlobalFontScale();
             double clockBack = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));
@@ -678,6 +844,7 @@ namespace NiHubNative
                 && clockUp > clockBaseFs * 1.25 && ipUp > ipBaseFs * 1.25
                 && topUp > topBaseFs * 1.25 && netUp > netBaseFs * 1.25
                 && Math.Abs(clockBack - clockBaseFs) < 0.05 && Math.Abs(ipBack - ipBaseFs) < 0.05;
+            TraceStep("gfs clock " + clockBaseFs.ToString("0.00") + "->" + clockUp.ToString("0.00") + " ip " + ipBaseFs.ToString("0.00") + "->" + ipUp.ToString("0.00") + " top " + topBaseFs.ToString("0.00") + "->" + topUp.ToString("0.00") + " net " + netBaseFs.ToString("0.00") + "->" + netUp.ToString("0.00") + " back " + clockBack.ToString("0.00") + "/" + ipBack.ToString("0.00"));
             Check("global-widget-font-scale", globalFontOk);
             Check("monitor-font-scale-no-clip", monForFont != null && mon130H > monBaseH + 10);
             Check("dualcalendar-font-scale-no-clip", dualForFont != null && dual130H > dualBaseH + 15);

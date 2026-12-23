@@ -181,6 +181,19 @@ namespace NiHubNative
         sealed class TopFiveSnap { public List<ProcSample> Top; public bool MemMode; public bool NeedQuick; }
         readonly int[] bgGate = new int[1];
 
+        // "Very high" thresholds: CPU row turns red from 50% of all cores, RAM row from 1 GiB
+        const double HotCpuPct = 50.0;
+        const double HotMemMiB = 1024.0;
+        static readonly Brush HotBrush = FrozenBrush("#FF4D4D");
+
+        static Brush FrozenBrush(string hex)
+        {
+            var b = GadgetAssets.HexBrush(hex);
+            var sb = b as SolidColorBrush;
+            if (sb != null && sb.CanFreeze) { sb.Freeze(); return sb; }
+            return b;
+        }
+
         TopFiveSnap CollectTopFive(bool memMode)
         {
             DateTime now = DateTime.UtcNow;
@@ -266,6 +279,20 @@ namespace NiHubNative
             }
         }
 
+        internal void ApplyRowsForTest(bool memMode, string[] names, double[] values)
+        {
+            var snap = new TopFiveSnap { MemMode = memMode, Top = new List<ProcSample>(), NeedQuick = false };
+            for (int i = 0; i < names.Length; i++)
+                snap.Top.Add(new ProcSample { Name = names[i], Cpu = memMode ? 0 : values[i], MemMiB = memMode ? values[i] : 0 });
+            ApplyTopFive(snap);
+        }
+
+        internal bool RowIsHot(int i)
+        {
+            if (i < 0 || i >= 5 || rowNames[i] == null) return false;
+            return ReferenceEquals(rowNames[i].Foreground, HotBrush);
+        }
+
         void ApplyTopFive(TopFiveSnap snap)
         {
             if (snap == null || rows == null) return;
@@ -288,16 +315,26 @@ namespace NiHubNative
                         : (((int)Math.Round(s.Cpu)).ToString(CultureInfo.InvariantCulture) + "%");
                     if (rowNames[i].Text != s.Name) rowNames[i].Text = s.Name;
                     if (rowVals[i].Text != valStr) rowVals[i].Text = valStr;
+                    // Heavy consumer -> whole row turns red so it stands out at a glance
+                    bool hot = snap.MemMode ? s.MemMiB >= HotMemMiB : s.Cpu >= HotCpuPct;
+                    Brush rowBrush = hot ? HotBrush : Brushes.White;
+                    if (!ReferenceEquals(rowNames[i].Foreground, rowBrush)) rowNames[i].Foreground = rowBrush;
+                    if (!ReferenceEquals(rowVals[i].Foreground, rowBrush)) rowVals[i].Foreground = rowBrush;
                 }
                 else
                 {
                     if (rowNames[i].Text.Length > 0) rowNames[i].Text = "";
                     if (rowVals[i].Text.Length > 0) rowVals[i].Text = "";
+                    if (!ReferenceEquals(rowNames[i].Foreground, Brushes.White))
+                    {
+                        rowNames[i].Foreground = Brushes.White;
+                        rowVals[i].Foreground = Brushes.White;
+                    }
                 }
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -871,7 +908,7 @@ namespace NiHubNative
             return m.Success ? Regex.Unescape(m.Groups[1].Value) : "";
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -1229,7 +1266,7 @@ namespace NiHubNative
             ringArc.Data = geom;
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -2713,7 +2750,7 @@ namespace NiHubNative
             return win;
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate { return BuildSettingsWindow(); });
         }

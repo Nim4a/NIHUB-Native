@@ -1,5 +1,5 @@
-param(
-    [string]$Version = "1.0.2"
+﻿param(
+    [string]$Version = "1.1.0"
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -25,6 +25,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'NiHUB.Native.exe') -Force
+Copy-Item -Path (Join-Path $root 'lib\*.dll') -Destination $stage -Force
 Copy-Item -LiteralPath (Join-Path $root 'assets\hub.ico') -Destination (Join-Path $stage 'hub.ico') -Force
 Copy-Item -LiteralPath (Join-Path $root 'assets\hub.png') -Destination (Join-Path $stage 'hub.png') -Force
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE') -Force

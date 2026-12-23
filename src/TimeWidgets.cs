@@ -186,7 +186,7 @@ namespace NiHubNative
             secondRot.Angle = sec * 6.0;
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات ساعت آنالوگ", 340, 520, delegate(StackPanel root, Action rebuild)
             {
@@ -227,6 +227,143 @@ namespace NiHubNative
                 sOpt.Children.Add(GadgetAssets.SettingsToggle("حرکت نرم ثانیه‌شمار (Sweep)", Sweep, delegate(bool v) { Opts["sweep"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
                 sOpt.Children.Add(GadgetAssets.SettingsSlider("شفافیت", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
                 root.Children.Add(sOpt);
+            });
+        }
+    }
+
+    /// <summary>
+    /// Braun wall clock built from the supplied asset pack (braun_watch_face_and_hands.zip):
+    /// face.png  = 1536² photo, hands erased, circle alpha-cropped (dial radius 620px);
+    /// hour.png  = terracotta hour hand, pivot-centred, pointing 12;
+    /// minute.png= navy minute hand, pivot-centred, pointing 12.
+    /// Live hands are Image layers rotated around the shared pivot, so they match the photo 1:1.
+    /// </summary>
+    public sealed class BraunClockWidget : UtilityWidget
+    {
+        public override string Id { get { return "braunclock"; } }
+        public override string Title { get { return "ساعت براون"; } }
+        public override string Category { get { return "time"; } }
+        public override bool HasSettings { get { return true; } }
+        protected override bool OwnSurface { get { return true; } }
+        protected override bool InitiallyVisible { get { return false; } }
+        protected override Size BaseSize { get { return new Size(196, 196); } }
+        protected override int DefaultRow { get { return 22; } }
+
+        const double Size_ = 196.0;
+        const double C = Size_ / 2.0;
+        const double DialR = 620.0;     // dial radius in face.png pixels (asset 1:1 with source photo)
+
+        Canvas dial;
+        Image faceImg, hourImg, minuteImg;
+        Ellipse hubCap;
+        Line secondHand;
+        RotateTransform hourRot, minuteRot, secondRot;
+        DispatcherTimer tickTimer;
+        double k;                       // asset px -> widget px scale
+
+        internal Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
+        bool Sweep { get { return GadgetAssets.Opt(Opts, "sweep", "1") != "0"; } }
+        bool ShowSeconds { get { return GadgetAssets.Opt(Opts, "sec", "0") == "1"; } }
+        double OpacityPct { get { return GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255); } }
+
+        public BraunClockWidget(NativeStore store) : base(store) { }
+
+        Image MakeHand(double assetSidePx)
+        {
+            double disp = assetSidePx * k;
+            var img = new Image
+            {
+                Width = disp, Height = disp, Stretch = Stretch.Fill,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                IsHitTestVisible = false
+            };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            Canvas.SetLeft(img, C - disp / 2.0);
+            Canvas.SetTop(img, C - disp / 2.0);
+            return img;
+        }
+
+        protected override UIElement BuildContent()
+        {
+            k = Size_ / (2.0 * DialR);   // face.png is the 1240px dial circle resampled to 620px
+            dial = new Canvas { Width = Size_, Height = Size_, FlowDirection = FlowDirection.LeftToRight };
+
+            faceImg = new Image { Width = Size_, Height = Size_, Stretch = Stretch.Fill, IsHitTestVisible = false };
+            RenderOptions.SetBitmapScalingMode(faceImg, BitmapScalingMode.HighQuality);
+            dial.Children.Add(faceImg);
+
+            hourRot = new RotateTransform(0);
+            minuteRot = new RotateTransform(0);
+            secondRot = new RotateTransform(0, C, C);
+
+            hourImg = MakeHand(657);
+            hourImg.RenderTransform = hourRot;
+            minuteImg = MakeHand(977);
+            minuteImg.RenderTransform = minuteRot;
+
+            dial.Children.Add(hourImg);
+            dial.Children.Add(minuteImg);
+
+            // navy centre cap: hides the dial's mounting hole and both hand bases, like the real nut
+            hubCap = new Ellipse { Width = 11.5, Height = 11.5, Fill = GadgetAssets.HexBrush("#162D65"), IsHitTestVisible = false };
+            Canvas.SetLeft(hubCap, C - 5.75);
+            Canvas.SetTop(hubCap, C - 5.75);
+            dial.Children.Add(hubCap);
+
+            secondHand = new Line
+            {
+                X1 = C, Y1 = C + 14, X2 = C, Y2 = C - 78,
+                StrokeThickness = 1.1, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+                RenderTransform = secondRot
+            };
+            dial.Children.Add(secondHand);
+
+            ApplySkin();
+            UpdateHands();
+            tickTimer = WhileVisible(TimeSpan.FromMilliseconds(Sweep ? 100 : 1000), UpdateHands);
+            return dial;
+        }
+
+        internal RotateTransform SecondRotTransform { get { return secondRot; } }
+        internal Image FaceImage { get { return faceImg; } }
+        internal Image HourImage { get { return hourImg; } }
+        internal Image MinuteImage { get { return minuteImg; } }
+
+        internal void ApplySkin()
+        {
+            if (faceImg.Source == null) faceImg.Source = GadgetAssets.Load("BraunClock.gadget", "face.png");
+            if (hourImg.Source == null) hourImg.Source = GadgetAssets.Load("BraunClock.gadget", "hour.png");
+            if (minuteImg.Source == null) minuteImg.Source = GadgetAssets.Load("BraunClock.gadget", "minute.png");
+            secondHand.Stroke = GadgetAssets.HexBrush("#9E1B22");
+            secondHand.Visibility = ShowSeconds ? Visibility.Visible : Visibility.Collapsed;
+            dial.Opacity = OpacityPct / 255.0;
+            if (tickTimer != null) tickTimer.Interval = TimeSpan.FromMilliseconds(Sweep ? 100 : 1000);
+        }
+
+        internal void SetSecondForTest(double angle) { secondRot.Angle = angle; }
+
+        internal void UpdateHands()
+        {
+            DateTime now = DateTime.Now;
+            double sec = Sweep ? (now.Second + now.Millisecond / 1000.0) : now.Second;
+            double min = now.Minute + sec / 60.0;
+            double hr = (now.Hour % 12) + min / 60.0;
+            hourRot.Angle = hr * 30.0;
+            minuteRot.Angle = min * 6.0;
+            secondRot.Angle = sec * 6.0;
+        }
+
+        protected override void OpenSettingsCore()
+        {
+            GadgetAssets.ShowSettings(Id, delegate
+            {
+                var root = new StackPanel();
+                var sO = GadgetAssets.SettingsSection(L10n.T("حرکت و شفافیت", "Motion & Opacity"));
+                sO.Children.Add(GadgetAssets.SettingsToggle(L10n.T("نمایش عقربه ثانیه", "Second hand"), ShowSeconds, delegate(bool v) { Opts["sec"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                sO.Children.Add(GadgetAssets.SettingsToggle(L10n.T("حرکت نرم ثانیه‌شمار (Sweep)", "Smooth sweep"), Sweep, delegate(bool v) { Opts["sweep"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
+                sO.Children.Add(GadgetAssets.SettingsSlider(L10n.T("شفافیت", "Opacity"), 60, 255, GadgetAssets.OptInt(Opts, "opacity", 255, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
+                root.Children.Add(sO);
+                return GadgetAssets.CreateSettingsWindow(L10n.T("تنظیمات ساعت براون", "Braun Clock Settings"), 320, 240, root);
             });
         }
     }
@@ -689,7 +826,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, L10n.T("تنظیمات Flip Clock", "Flip Clock Settings"), 350, 560, delegate(StackPanel root, Action rebuild)
             {
@@ -858,7 +995,7 @@ namespace NiHubNative
             ApplySkin();
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات Cyber Clock", 340, 520, delegate(StackPanel root, Action rebuild)
             {
@@ -1074,7 +1211,9 @@ namespace NiHubNative
             {
                 Width = 2,
                 CornerRadius = new CornerRadius(1),
-                HorizontalAlignment = HorizontalAlignment.Left, // In RTL Grid, Left = visual RIGHT edge (inline-start)
+                // Shamsi half: green strip on the box's visual LEFT edge (RTL: Right = visual left);
+                // Gregorian half keeps its strip on the box's visual right (inline-start).
+                HorizontalAlignment = isShamsi ? HorizontalAlignment.Right : HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Stretch,
                 Margin = new Thickness(0, 14, 0, 14),
                 IsHitTestVisible = false
@@ -1135,6 +1274,9 @@ namespace NiHubNative
             half.Child = inner;
             return half;
         }
+
+        internal Border ShamsiEdgeElement { get { return sEdge; } }
+        internal Border ShamsiHalfElement { get { return sHalf; } }
 
         public void RecomputeSize()
         {
@@ -1274,7 +1416,7 @@ namespace NiHubNative
             gMonth.Text = now.ToString("MMM yyyy", CultureInfo.InvariantCulture);
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم دوگانه", 330, 440, delegate(StackPanel root, Action rebuild)
             {

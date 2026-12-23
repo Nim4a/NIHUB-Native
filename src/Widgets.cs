@@ -152,7 +152,15 @@ namespace NiHubNative
         protected virtual bool InitiallyVisible { get { return true; } }
         public virtual bool HasSettings { get { return false; } }
         public virtual string Category { get { return "system"; } }
-        public virtual void OpenSettings() { }
+        public void OpenSettings()
+        {
+            // Every settings dialog gets the shared "Size" slider (see GadgetAssets.AppendSizeSection).
+            GadgetAssets.SizeSettingsTarget = this;
+            try { OpenSettingsCore(); }
+            finally { GadgetAssets.SizeSettingsTarget = null; }
+        }
+
+        protected virtual void OpenSettingsCore() { }
         protected virtual void PopulateContextMenu(ContextMenu menu) { }
 
         protected DispatcherTimer WhileVisible(TimeSpan interval, Action refresh)
@@ -269,7 +277,7 @@ namespace NiHubNative
             ScheduleSave();
         }
 
-        protected void ApplyScale()
+        protected virtual void ApplyScale()
         {
             double scale = Position.Scale <= 0 ? 1.0 : Position.Scale;
             var content = Content as FrameworkElement;
@@ -281,6 +289,8 @@ namespace NiHubNative
 
         void ApplyBounds()
         {
+            // NetworkWidget uses SizeToContent.Height, so Height can be NaN: fall back to the real height.
+            double winH = double.IsNaN(Height) || Height <= 0 ? (ActualHeight > 0 ? ActualHeight : PreferredSize.Height) : Height;
             double dpi = GadgetAssets.SystemDpiScale();
             Rect area = SystemParameters.WorkArea;
             double x = Position.X;
@@ -295,7 +305,7 @@ namespace NiHubNative
                     var b = screen.WorkingArea;
                     var dipRect = new Rect(b.X / dpi, b.Y / dpi, b.Width / dpi, b.Height / dpi);
                     unionArea.Union(dipRect);
-                    if (dipRect.Contains(new Point(x + Width / 2.0, y + Height / 2.0)))
+                    if (dipRect.Contains(new Point(x + Width / 2.0, y + winH / 2.0)))
                     {
                         area = dipRect;
                         matched = true;
@@ -308,7 +318,7 @@ namespace NiHubNative
                     // pick nearest monitor in DIPs and clamp cleanly inside its working area.
                     Rect best = area;
                     double bestDist = double.MaxValue;
-                    double cx = x + Width / 2.0, cy = y + Height / 2.0;
+                    double cx = x + Width / 2.0, cy = y + winH / 2.0;
                     foreach (var screen in System.Windows.Forms.Screen.AllScreens)
                     {
                         var b = screen.WorkingArea;
@@ -337,7 +347,7 @@ namespace NiHubNative
                 }
             }
             Left = Math.Round(Math.Max(area.Left + 4, Math.Min(x, Math.Max(area.Left + 4, area.Right - Width - 4))));
-            Top = Math.Round(Math.Max(area.Top + 4, Math.Min(y, Math.Max(area.Top + 4, area.Bottom - Height - 4))));
+            Top = Math.Round(Math.Max(area.Top + 4, Math.Min(y, Math.Max(area.Top + 4, area.Bottom - winH - 4))));
             SavePositionNow();
         }
 
@@ -501,7 +511,7 @@ namespace NiHubNative
             date.Text = Persian.Date(now);
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات ساعت", 310, 280, delegate(StackPanel root, Action rebuild)
             {
@@ -600,7 +610,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم", 300, 240, delegate(StackPanel root, Action rebuild)
             {
@@ -795,7 +805,7 @@ namespace NiHubNative
             GadgetAssets.SetRoundClip(shell, 14);
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, L10n.T("تنظیمات فضای دیسک", "Disk Space Settings"), 310, 290, delegate(StackPanel root, Action rebuild)
             {
@@ -846,7 +856,9 @@ namespace NiHubNative
 
         readonly NativeSystem system = new NativeSystem();
         Border card, cpuFill, ramFill, gpuFill;
-        Border cpuMod, ramMod, gpuMod, netMod;
+        Border cpuMod, ramMod, gpuMod, netMod, tempMod;
+        TextBlock tempCpuVal, tempGpuVal, tempBoardVal, tempCpuCap, tempGpuCap, tempBoardCap;
+        TempSensor tempSensor;
         double dynamicWidth = 275;
         double dynamicHeight = 224;
         double InnerBarWidth { get { return Math.Max(180.0, dynamicWidth - 43.0); } }
@@ -875,6 +887,7 @@ namespace NiHubNative
         bool ModRam { get { return GadgetAssets.Opt(Opts, "mod_ram", "1") != "0"; } }
         bool ModGpu { get { return GadgetAssets.Opt(Opts, "mod_gpu", "0") == "1"; } }
         bool ModNet { get { return GadgetAssets.Opt(Opts, "mod_net", "1") != "0"; } }
+        bool ModTemp { get { return GadgetAssets.Opt(Opts, "mod_temp", "1") != "0"; } }
         bool PerCore { get { return GadgetAssets.Opt(Opts, "percore", "1") != "0"; } }
         bool ShowHost { get { return GadgetAssets.Opt(Opts, "host", "1") != "0"; } }
         int IntervalSec { get { return GadgetAssets.OptInt(Opts, "interval", 1, 1, 5); } }
@@ -942,6 +955,18 @@ namespace NiHubNative
             gpuMod = BuildMetricCard("گرافیک (GPU)", "3D", out gpuVal, out gpuSubTmp, out gpuFill);
             stack.Children.Add(gpuMod);
 
+            // Temperature card: CPU / GPU / motherboard numbers side by side in one compact card (no title)
+            tempMod = new Border { CornerRadius = new CornerRadius(9), Padding = new Thickness(9, 6, 9, 6), Margin = new Thickness(0, 0, 0, 6) };
+            var tempRow = new UniformGrid { Columns = 3, Margin = new Thickness(0, 5, 0, 5) };
+            tempCpuVal = TempCell("پردازنده", out tempCpuCap, tempRow);
+            tempGpuVal = TempCell("گرافیک", out tempGpuCap, tempRow);
+            tempBoardVal = TempCell("مادربرد", out tempBoardCap, tempRow);
+            // spread the three readings across the card: right cell hugs the right edge (RTL start),
+            // middle centred, left cell hugs the left edge (aligned with the other cards' left numbers)
+            ((FrameworkElement)tempRow.Children[1]).HorizontalAlignment = HorizontalAlignment.Center;
+            ((FrameworkElement)tempRow.Children[2]).HorizontalAlignment = HorizontalAlignment.Right;
+            tempMod.Child = tempRow;
+
             netMod = new Border { CornerRadius = new CornerRadius(9), Padding = new Thickness(9, 6, 9, 6), Margin = new Thickness(0, 0, 0, 2) };
             var netStack = new StackPanel();
             var netHead = new DockPanel();
@@ -963,6 +988,7 @@ namespace NiHubNative
             netStack.Children.Add(sparkCanvas);
             netMod.Child = netStack;
             stack.Children.Add(netMod);
+            stack.Children.Add(tempMod);
 
             card.Child = stack;
             card.Loaded += delegate { RecomputeHeight(); };
@@ -974,10 +1000,39 @@ namespace NiHubNative
                 if (IsVisible) { sampleTimer.Interval = TimeSpan.FromSeconds(IntervalSec); sampleTimer.Start(); SampleAsync(); }
                 else sampleTimer.Stop();
             };
-            Closed += delegate { sampleTimer.Stop(); };
+            Closed += delegate { sampleTimer.Stop(); try { if (tempSensor != null) tempSensor.Dispose(); } catch { } };
             if (IsVisible) sampleTimer.Start();
             SampleAsync();
             return card;
+        }
+
+        static TextBlock TempCell(string caption, out TextBlock capTxt, UniformGrid host)
+        {
+            // one horizontal line per cell: caption then the bold number, all cells share the row
+            var cell = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
+            var cap = new TextBlock { Text = caption, FontFamily = Theme.Font, FontSize = 9.5, Foreground = GadgetAssets.HexBrush("#94a3b8"), VerticalAlignment = VerticalAlignment.Center };
+            var val = new TextBlock { Text = "—", FontFamily = Theme.Font, FontSize = 12.5, FontWeight = FontWeights.Bold, FlowDirection = FlowDirection.LeftToRight, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0) };
+            cell.Children.Add(cap);
+            cell.Children.Add(val);
+            host.Children.Add(cell);
+            capTxt = cap;
+            return val;
+        }
+
+        const double TempLimitCpu = 80;   // °C — past this the reading turns red
+        const double TempLimitGpu = 80;
+        const double TempLimitBoard = 60;
+
+        static void ApplyTempText(TextBlock val, bool ready, double celsius, double limit)
+        {
+            if (!ready || double.IsNaN(celsius))
+            {
+                val.Text = "—";
+                val.Foreground = GadgetAssets.HexBrush("#94a3b8");
+                return;
+            }
+            val.Text = Persian.Digits((int)Math.Round(celsius)) + "°";
+            val.Foreground = celsius > limit ? B_Red : B_Emerald;
         }
 
         static Border BuildMetricCard(string label, string sub, out TextBlock valTxt, out TextBlock subTxt, out Border fill)
@@ -1042,7 +1097,7 @@ namespace NiHubNative
             GadgetAssets.SetRoundClip(card, CardRad);
 
             var subBg = isLight ? GadgetAssets.HexBrush("#ffffff", 215) : (th == "oled" ? GadgetAssets.HexBrush("#111318") : GadgetAssets.HexBrush("#1e2534"));
-            foreach (var b in new[] { cpuMod, ramMod, gpuMod, netMod }) b.Background = subBg;
+            foreach (var b in new[] { cpuMod, ramMod, gpuMod, tempMod, netMod }) b.Background = subBg;
 
             var ink = GadgetAssets.HexBrush(isLight ? "#111827" : "#f8fafc");
             hdrTitle.Foreground = ink;
@@ -1053,11 +1108,12 @@ namespace NiHubNative
             cpuMod.Visibility = ModCpu ? Visibility.Visible : Visibility.Collapsed;
             ramMod.Visibility = ModRam ? Visibility.Visible : Visibility.Collapsed;
             gpuMod.Visibility = ModGpu ? Visibility.Visible : Visibility.Collapsed;
+            tempMod.Visibility = ModTemp ? Visibility.Visible : Visibility.Collapsed;
             netMod.Visibility = ModNet ? Visibility.Visible : Visibility.Collapsed;
             coreGrid.Visibility = PerCore ? Visibility.Visible : Visibility.Collapsed;
 
             // Zero bottom margin on whichever module is last visible so card bottom padding is symmetric
-            var mods = new[] { cpuMod, ramMod, gpuMod, netMod };
+            var mods = new[] { cpuMod, ramMod, gpuMod, netMod, tempMod };
             int lastVis = -1;
             for (int i = 0; i < mods.Length; i++) if (mods[i].Visibility == Visibility.Visible) lastVis = i;
             for (int i = 0; i < mods.Length; i++) mods[i].Margin = new Thickness(0, 0, 0, i == lastVis ? 0 : 6);
@@ -1093,17 +1149,58 @@ namespace NiHubNative
             RecomputeHeight();
         }
 
-        sealed class MonSnap { public MachineSample S; public double[] Cores; public double GpuPct; }
+        internal Border TempCardElement { get { return tempMod; } }
+        internal Border RamCardElement { get { return ramMod; } }
+        internal Border NetCardElement { get { return netMod; } }
+        internal void SetTempForTest(int idx, double c) { if (idx == 1) ApplyTempText(tempGpuVal, true, c, TempLimitGpu); else if (idx == 2) ApplyTempText(tempBoardVal, true, c, TempLimitBoard); else ApplyTempText(tempCpuVal, true, c, TempLimitCpu); }
+        internal string TempCellColorHex(int idx) { var b = (idx == 1 ? tempGpuVal : idx == 2 ? tempBoardVal : tempCpuVal).Foreground as SolidColorBrush; return b == null ? "" : b.Color.ToString(); }
+        internal string TempValuesText { get { return tempCpuVal.Text + "|" + tempGpuVal.Text + "|" + tempBoardVal.Text; } }
+        internal void RefreshForTest() { ApplySkin(); }
+        internal bool SampleTempSyncForTest()
+        {
+            try
+            {
+                if (tempSensor == null) tempSensor = new TempSensor();
+                TempSample ts = tempSensor.Sample();
+                ApplyTempText(tempCpuVal, ts.CpuReady, ts.Cpu, TempLimitCpu);
+                ApplyTempText(tempGpuVal, ts.GpuReady, ts.Gpu, TempLimitGpu);
+                ApplyTempText(tempBoardVal, ts.BoardReady, ts.Board, TempLimitBoard);
+                return ts.CpuReady;
+            }
+            catch { return false; }
+        }
+
+        const int TempEveryTicks = 10;   // temps move slowly; LHM's CPU update is ~70 ms, so 10 s keeps it ~0.7% of one core
+        int tempSkip;
+
+        sealed class MonSnap { public MachineSample S; public double[] Cores; public double GpuPct; public TempSample T; }
 
         void SampleAsync()
         {
             bool needCores = PerCore;
             bool needGpu = ModGpu;
+            // LibreHardwareMonitor's CPU update costs ~60-90 ms, so temperatures are refreshed every
+            // TempEveryTicks samples (they move slowly) instead of on every 1 s tick.
+            bool needTemp = false;
+            if (ModTemp)
+            {
+                if (tempSkip <= 0) { needTemp = true; tempSkip = TempEveryTicks - 1; }
+                else tempSkip--;
+            }
             GadgetAssets.RunBgGate(sampleGate, delegate
             {
                 var snap = new MonSnap { S = system.Sample(), GpuPct = -1 };
                 if (needCores) snap.Cores = system.SamplePerCore();
                 if (needGpu) snap.GpuPct = system.SampleGpuPercent();
+                if (needTemp)
+                {
+                    try
+                    {
+                        if (tempSensor == null) tempSensor = new TempSensor();
+                        snap.T = tempSensor.Sample();
+                    }
+                    catch { snap.T = null; }
+                }
                 return snap;
             }, ApplySample, Dispatcher);
         }
@@ -1141,6 +1238,19 @@ namespace NiHubNative
                 gpuVal.Text = Persian.Digits(gpu) + "٪";
                 gpuFill.Width = Math.Max(2, barW * gpu / 100.0);
                 gpuFill.Background = BrushForLoad(gpu);
+            }
+
+            if (ModTemp)
+            {
+                // Temps are sampled every TempEveryTicks ticks: on ticks without a fresh sample keep the
+                // last reading on screen instead of blanking it back to "—".
+                TempSample ts = snap.T;
+                if (ts != null)
+                {
+                    ApplyTempText(tempCpuVal, ts.CpuReady, ts.Cpu, TempLimitCpu);
+                    ApplyTempText(tempGpuVal, ts.GpuReady, ts.Gpu, TempLimitGpu);
+                    ApplyTempText(tempBoardVal, ts.BoardReady, ts.Board, TempLimitBoard);
+                }
             }
 
             if (ModNet)
@@ -1184,7 +1294,7 @@ namespace NiHubNative
             return ((int)bps).ToString(CultureInfo.InvariantCulture) + " B/s";
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات مانیتور سیستم", 340, 560, delegate(StackPanel root, Action rebuild)
             {
@@ -1211,6 +1321,7 @@ namespace NiHubNative
                 sM.Children.Add(GadgetAssets.SettingsToggle("نمودار هسته‌ها (Per-Core)", PerCore, delegate(bool v) { Opts["percore"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
                 sM.Children.Add(GadgetAssets.SettingsToggle("حافظه (RAM)", ModRam, delegate(bool v) { Opts["mod_ram"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
                 sM.Children.Add(GadgetAssets.SettingsToggle("گرافیک (GPU)", ModGpu, delegate(bool v) { Opts["mod_gpu"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); if (v) SampleAsync(); }));
+                sM.Children.Add(GadgetAssets.SettingsToggle("دما (پردازنده / گرافیک / مادربرد)", ModTemp, delegate(bool v) { Opts["mod_temp"] = v ? "1" : "0"; tempSkip = 0; ScheduleSave(); ApplySkin(); if (v) SampleAsync(); }));
                 sM.Children.Add(GadgetAssets.SettingsToggle("شبکه + نمودار زنده", ModNet, delegate(bool v) { Opts["mod_net"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
                 sM.Children.Add(GadgetAssets.SettingsToggle("نمایش نام سیستم در هدر", ShowHost, delegate(bool v) { Opts["host"] = v ? "1" : "0"; ScheduleSave(); ApplySkin(); }));
                 root.Children.Add(sM);
@@ -1482,7 +1593,7 @@ namespace NiHubNative
             charTxt.Foreground = muted;
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات یادداشت", 325, 420, delegate(StackPanel root, Action rebuild)
             {
@@ -2228,28 +2339,47 @@ namespace NiHubNative
             RecomputeNetworkHeight();
         }
 
+        // Height is CONTENT-DRIVEN (SizeToContent.Height): the window always equals the card, so no
+        // row can be clipped at any font scale / widget scale, and a stale WPF measure cache can
+        // never leave the card shorter than its rows again.
+        protected override void ApplyScale()
+        {
+            double scale = Position.Scale <= 0 ? 1.0 : Position.Scale;
+            var content = Content as FrameworkElement;
+            if (content != null)
+                content.LayoutTransform = Math.Abs(scale - 1.0) < 0.001 ? Transform.Identity : (Transform)new ScaleTransform(scale, scale);
+            Width = Math.Round(BaseSize.Width * scale);
+            // Height intentionally untouched: SizeToContent.Height + LayoutTransform give the exact
+            // scaled height (content.DesiredHeight * scale).
+        }
+
         void RecomputeNetworkHeight()
         {
             if (card == null) return;
             card.Height = double.NaN;
             card.Measure(new Size(CardW, double.PositiveInfinity));
             double needed = Math.Max(74, Math.Ceiling(card.DesiredSize.Height));
-            if (Math.Abs(needed - dynamicHeight) > 0.5)
-            {
-                dynamicHeight = needed;
-                card.Height = dynamicHeight;
-                ApplyScale();
-            }
-            else
-            {
-                card.Height = dynamicHeight;
-            }
+            dynamicHeight = needed;      // bookkeeping only (BaseSize / PreferredSize)
+            if (SizeToContent != SizeToContent.Height) SizeToContent = SizeToContent.Height;
             GadgetAssets.SetRoundClip(card, CardRad);
         }
 
+        bool heightRecomputeQueued;
+
         protected override void OnGlobalFontScaleChanged()
         {
+            // A FontSize change only reaches WPF's measure caches on the NEXT layout pass
+            // (Render priority runs before Loaded), so measuring synchronously here returns the
+            // PRE-scale height: the card keeps the old height and the last adapter row is cut off
+            // at font scales > 100%. Re-measure once the layout pass has settled.
             RecomputeNetworkHeight();
+            if (heightRecomputeQueued) return;
+            heightRecomputeQueued = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                heightRecomputeQueued = false;
+                RecomputeNetworkHeight();
+            }));
         }
 
         void ToggleBluetooth(bool targetEnabled)
@@ -2447,10 +2577,13 @@ namespace NiHubNative
             {
                 Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin();
             }));
+            sVis.Children.Add(GadgetAssets.SettingsSlider(L10n.T("اندازه", "Size"), 60, 160,
+                Math.Max(60, Math.Min(160, (int)Math.Round((Position.Scale <= 0 ? 1.0 : Position.Scale) * 100))), "%",
+                delegate(int v) { SetScalePercent(v); }));
             root.Children.Add(sVis);
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, L10n.T("تنظیمات شبکه‌ها", "Networks Settings"), 320, 580, BuildSettingsContent);
         }

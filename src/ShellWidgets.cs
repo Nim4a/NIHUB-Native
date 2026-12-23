@@ -141,7 +141,7 @@ namespace NiHubNative
             return grid;
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -567,7 +567,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -810,7 +810,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {
@@ -2372,7 +2372,7 @@ namespace NiHubNative
             });
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(Id, delegate
             {

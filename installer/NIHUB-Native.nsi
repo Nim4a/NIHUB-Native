@@ -1,4 +1,4 @@
-; NIHUB Native — Windows Installer (NSIS)
+﻿; NIHUB Native — Windows Installer (NSIS)
 ; Build: powershell -ExecutionPolicy Bypass -File installer\build-release.ps1
 ; Output: installer\out\NIHUB-Native-Setup-<version>.exe
 
@@ -19,7 +19,7 @@ SetCompressor /SOLID lzma
 !define APP_REG_KEY "Software\${APP_NAME}"
 
 !ifndef VERSION
-  !define VERSION "1.0.2"
+  !define VERSION "1.1.0"
 !endif
 !ifndef STAGE
   !define STAGE "${__FILEDIR__}\stage"
@@ -37,7 +37,7 @@ RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
 
-VIProductVersion "1.0.2.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey "ProductName"     "${APP_NAME}"
 VIAddVersionKey "FileDescription" "NIHUB Native Setup"
 VIAddVersionKey "CompanyName"     "${APP_PUB}"

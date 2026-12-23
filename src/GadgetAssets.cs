@@ -440,6 +440,7 @@ namespace NiHubNative
             {
                 root.Children.Clear();
                 build(root, rebuild);
+                AppendSizeSection(root);
             };
             rebuild();
             var win = CreateSettingsWindow(title, width, height, root);
@@ -484,6 +485,35 @@ namespace NiHubNative
             win.Show();
         }
 
+        /// <summary>Widget whose settings dialog is currently being built; the shared Size slider binds to it.</summary>
+        public static NativeWidget SizeSettingsTarget;
+
+        const string SizeSectionTag = "nihubSizeSection";
+
+        /// <summary>
+        /// Appends the shared widget "Size" slider (60–160% of Position.Scale) to a settings panel.
+        /// Widgets that ship their own size control (Networks, Volume) opt out so they never show two.
+        /// </summary>
+        public static void AppendSizeSection(StackPanel root)
+        {
+            var w = SizeSettingsTarget;
+            if (root == null || w == null) return;
+            string id = w.Id ?? "";
+            if (id == "network" || id == "audiooutput" || id == "sounddeck") return;
+            foreach (UIElement c in root.Children)
+            {
+                var fe = c as FrameworkElement;
+                if (fe != null && SizeSectionTag.Equals(fe.Tag as string)) return;
+            }
+            int pct = (int)Math.Round((w.Position.Scale <= 0 ? 1.0 : w.Position.Scale) * 100);
+            if (pct < 60) pct = 60;
+            if (pct > 160) pct = 160;
+            var sl = SettingsSlider(L10n.T("اندازه", "Size"), 60, 160, pct, "%", delegate(int v) { w.SetScalePercent(v); });
+            sl.Tag = SizeSectionTag;
+            sl.Margin = new Thickness(0, 4, 0, 0);
+            root.Children.Add(sl);
+        }
+
         public static Window CreateSettingsWindow(string title, double width, double height, UIElement body)
         {
             bool dk = DarkSettings;
@@ -502,6 +532,8 @@ namespace NiHubNative
             };
             ApplyRoundedWindowCorners(win);
             ApplyDarkTitleBar(win, dk);
+            var bodyPanel = body as StackPanel;
+            if (bodyPanel != null) AppendSizeSection(bodyPanel);
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,

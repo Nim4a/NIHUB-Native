@@ -249,7 +249,7 @@ namespace NiHubNative
             ramDetailTxt.Text = string.Format(CultureInfo.InvariantCulture, "Used {0:0.0} / {1:0.0} GB", sample.RamUsedGiB, sample.RamTotalGiB);
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات All CPU Meter", 325, 390, delegate(StackPanel root, Action rebuild)
             {
@@ -464,7 +464,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات Drives Meter", 320, 310, delegate(StackPanel root, Action rebuild)
             {
@@ -772,7 +772,7 @@ namespace NiHubNative
             reminderWin.Show();
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم شمسی", 325, 390, delegate(StackPanel root, Action rebuild)
             {
@@ -959,7 +959,7 @@ namespace NiHubNative
             }
         }
 
-        public override void OpenSettings()
+        protected override void OpenSettingsCore()
         {
             GadgetAssets.ShowSettings(ref settingsWin, "تنظیمات تقویم میلادی", 325, 430, delegate(StackPanel root, Action rebuild)
             {
