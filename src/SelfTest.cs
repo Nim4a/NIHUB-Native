@@ -196,7 +196,7 @@ namespace NiHubNative
             var finalStore = new NativeStore(testData);
             ClipboardHub.Initialize(finalStore);
             var widgets = NativeApp.CreateWidgets(finalStore);
-            Check("catalog-time", widgets.Length == 28 && widgets.Any(w => w.Id == "braunclock") && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi"));
+            Check("catalog-time", widgets.Length == 27 && widgets.Any(w => w.Id == "braunclock") && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi"));
 
             var layoutStore = new NativeStore(Path.Combine(outputDirectory, "layout-" + Guid.NewGuid().ToString("N")));
             var layoutWidgets = NativeApp.CreateWidgets(layoutStore);
@@ -306,14 +306,6 @@ namespace NiHubNative
                 waveHeaderOrderOk = pPct.X < pMut.X; // % on far left, mute button immediately to its right (exact WaveVolume.gadget)
             }
             Check("wavevolume-header-order", waveHeaderOrderOk);
-            var topo = widgets.OfType<TopologyWidget>().FirstOrDefault();
-            bool topoOk = topo != null
-                && topo.HeaderElement != null && topo.HeaderElement.Text == "NETWORK//TOPOLOGY"
-                && topo.CaptionElement != null && topo.CaptionElement.Text.Contains("شبکه خانگی")
-                && topo.MeshCanvas != null && topo.PillCount == 10 && topo.MeshLineCount == 45
-                && File.Exists(Path.Combine(outputDirectory, "nettopology.png"));
-            TraceStep("topology pills=" + (topo != null ? topo.PillCount : -1) + " edges=" + (topo != null ? topo.MeshLineCount : -1));
-            Check("nettopology-card", topoOk);
             if (dualCal != null)
             {
                 dualCal.Position.X = 5200;
@@ -822,20 +814,12 @@ namespace NiHubNative
                 dualForFont.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
                 Capture(dualForFont, Path.Combine(outputDirectory, "dualcalendar-font130.png"));
             }
-            var topoForFont = widgets.OfType<TopologyWidget>().FirstOrDefault();
-            if (topoForFont != null)
-            {
-                topoForFont.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
-                Capture(topoForFont, Path.Combine(outputDirectory, "nettopology-font130.png"));
-                TraceStep("topology font130 captionFs=" + topoForFont.CaptionElement.FontSize.ToString("0.00") + " unscaled=" + topoForFont.FontsUnscaledForTest + " w=" + topoForFont.ActualWidth.ToString("0.0"));
-            }
             double mon130H = monForFont != null ? monForFont.Height : 0;
             double dual130H = dualForFont != null ? dualForFont.Height : 0;
             double clockUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));
             double ipUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "ipinfo"));
             double topUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "topfive10"));
             double netUp = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "network"));
-            Check("nettopology-font130-unscaled", topoForFont != null && topoForFont.FontsUnscaledForTest);
             finalStore.Data.WidgetFontScale = 100;
             foreach (var w in widgets) w.ApplyGlobalFontScale();
             double clockBack = FirstTextBlockFontSize(widgets.FirstOrDefault(w => w.Id == "clock"));

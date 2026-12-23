@@ -178,8 +178,7 @@ namespace NiHubNative
                 new FlipClipWidget(source),
                 new RetroClipWidget(source),
                 new BraunClockWidget(source),
-                new DockWidget(source),
-                new TopologyWidget(source)
+                new DockWidget(source)
             };
         }
 
