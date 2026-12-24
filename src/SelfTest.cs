@@ -297,6 +297,17 @@ namespace NiHubNative
                 TraceStep("dualcalendar edge x=" + edgePos.X.ToString("0.0") + " halfW=" + dualCal.ShamsiHalfElement.ActualWidth.ToString("0.0"));
             }
             Check("dualcalendar-shamsi-edge-left", dualEdgeLeftOk);
+            bool dualDateOk = false;
+            if (dualCal != null)
+            {
+                DateTime now0 = DateTime.Now;
+                var pc0 = new System.Globalization.PersianCalendar();
+                string expS = Persian.Digits(pc0.GetDayOfMonth(now0)) + "/" + Persian.Digits(pc0.GetMonth(now0)) + "/" + Persian.Digits(pc0.GetYear(now0));
+                string expG = now0.Day.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" + now0.Month.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" + now0.Year.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                dualDateOk = dualCal.ShamsiDateText == expS && dualCal.GregorianDateText == expG;
+                TraceStep("dualcalendar numeric dates s=" + dualCal.ShamsiDateText + " g=" + dualCal.GregorianDateText);
+            }
+            Check("dualcalendar-numeric-date", dualDateOk);
             var waveVol = widgets.OfType<WaveWidget>().FirstOrDefault();
             bool waveHeaderOrderOk = false;
             if (waveVol != null && waveVol.PercentElement != null && waveVol.MuteButtonElement != null)

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Windows;
@@ -1071,7 +1071,7 @@ namespace NiHubNative
         double dynamicWidth = 242;
         double dynamicHeight = 147;
         Border card, topSheen, sHalf, gHalf, sEdge, gEdge;
-        TextBlock sWeek, sepDot, gWeek, sDay, sMonth, sTag, gDay, gMonth, gTag;
+        TextBlock sWeek, sepDot, gWeek, sDay, sMonth, sTag, gDay, gMonth, gTag, sDate, gDate;
         Window settingsWin;
 
         Dictionary<string, string> Opts { get { return Store.Data.OptionsFor(Id); } }
@@ -1174,11 +1174,11 @@ namespace NiHubNative
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(9) });
             split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            sHalf = BuildHalfCard(true, out sEdge, out sDay, out sMonth, out sTag);
+            sHalf = BuildHalfCard(true, out sEdge, out sDay, out sMonth, out sTag, out sDate);
             Grid.SetColumn(sHalf, 0); // In RTL, col 0 = visual RIGHT
             split.Children.Add(sHalf);
 
-            gHalf = BuildHalfCard(false, out gEdge, out gDay, out gMonth, out gTag);
+            gHalf = BuildHalfCard(false, out gEdge, out gDay, out gMonth, out gTag, out gDate);
             Grid.SetColumn(gHalf, 2); // In RTL, col 2 = visual LEFT
             split.Children.Add(gHalf);
 
@@ -1195,7 +1195,7 @@ namespace NiHubNative
             return card;
         }
 
-        Border BuildHalfCard(bool isShamsi, out Border edgeBar, out TextBlock bigTxt, out TextBlock monTxt, out TextBlock tagTxt)
+        Border BuildHalfCard(bool isShamsi, out Border edgeBar, out TextBlock bigTxt, out TextBlock monTxt, out TextBlock tagTxt, out TextBlock dateTxt)
         {
             var half = new Border
             {
@@ -1226,6 +1226,7 @@ namespace NiHubNative
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(6, 5, 6, 6)
             };
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -1270,6 +1271,21 @@ namespace NiHubNative
             Grid.SetRow(tagTxt, 2);
             content.Children.Add(tagTxt);
 
+            // full numeric date of the day under the tag, e.g. ۱۱/۲/۱۴۰۵ (Shamsi) and 11/2/2026 (Gregorian)
+            dateTxt = new TextBlock
+            {
+                Text = "",
+                FontFamily = isShamsi ? Theme.Font : new FontFamily("Segoe UI"),
+                FontSize = 9,
+                FontWeight = FontWeights.Normal,
+                FlowDirection = FlowDirection.LeftToRight,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            Grid.SetRow(dateTxt, 3);
+            content.Children.Add(dateTxt);
+
             inner.Children.Add(content);
             half.Child = inner;
             return half;
@@ -1277,6 +1293,16 @@ namespace NiHubNative
 
         internal Border ShamsiEdgeElement { get { return sEdge; } }
         internal Border ShamsiHalfElement { get { return sHalf; } }
+        internal string ShamsiDateText { get { return sDate != null ? sDate.Text : ""; } }
+        internal string GregorianDateText { get { return gDate != null ? gDate.Text : ""; } }
+
+        static void InvalidateMeasureTree(DependencyObject node)
+        {
+            UIElement el = node as UIElement;
+            if (el != null) el.InvalidateMeasure();
+            int n = VisualTreeHelper.GetChildrenCount(node);
+            for (int i = 0; i < n; i++) InvalidateMeasureTree(VisualTreeHelper.GetChild(node, i));
+        }
 
         public void RecomputeSize()
         {
@@ -1286,9 +1312,20 @@ namespace NiHubNative
             bool changed = Math.Abs(newW - dynamicWidth) > 0.5;
             dynamicWidth = newW;
             card.Width = dynamicWidth;
-            card.Height = double.NaN;
-            card.Measure(new Size(dynamicWidth, double.PositiveInfinity));
-            double needed = Math.Max(Math.Round(147.0 * (1.0 + (f - 1.0) * 0.65)), Math.Ceiling(card.DesiredSize.Height) + 6.0);
+            // Measure in natural units: with a widget LayoutTransform active (size slider) DesiredSize comes
+            // back in scaled coordinates and would shrink the card instead of fitting the new row.
+            Transform savedT = card.LayoutTransform;
+            bool hadT = savedT != null && !savedT.Value.IsIdentity;
+            if (hadT) card.LayoutTransform = Transform.Identity;
+            double needed;
+            try
+            {
+                card.Height = double.NaN;
+                InvalidateMeasureTree(card);
+                card.Measure(new Size(dynamicWidth, double.PositiveInfinity));
+                needed = Math.Max(Math.Round(147.0 * (1.0 + (f - 1.0) * 0.65)), Math.Ceiling(card.DesiredSize.Height) + 6.0);
+            }
+            finally { if (hadT) card.LayoutTransform = savedT; }
             if (Math.Abs(needed - dynamicHeight) > 0.5)
             {
                 dynamicHeight = needed;
@@ -1342,6 +1379,8 @@ namespace NiHubNative
                 gMonth.Foreground = GadgetAssets.HexBrush("#3a3327");
                 sTag.Foreground = GadgetAssets.HexBrush("#847a6b");
                 gTag.Foreground = GadgetAssets.HexBrush("#847a6b");
+                sDate.Foreground = GadgetAssets.HexBrush("#847a6b");
+                gDate.Foreground = GadgetAssets.HexBrush("#847a6b");
             }
             else if (th == "glass")
             {
@@ -1400,6 +1439,8 @@ namespace NiHubNative
             gMonth.Foreground = GadgetAssets.HexBrush("#e6eef4");
             sTag.Foreground = GadgetAssets.HexBrush("#7c8e9c");
             gTag.Foreground = GadgetAssets.HexBrush("#7c8e9c");
+            sDate.Foreground = GadgetAssets.HexBrush("#7c8e9c");
+            gDate.Foreground = GadgetAssets.HexBrush("#7c8e9c");
         }
 
         void UpdateDates()
@@ -1414,6 +1455,9 @@ namespace NiHubNative
             gWeek.Text = now.ToString("dddd", CultureInfo.InvariantCulture);
             gDay.Text = now.Day.ToString(CultureInfo.InvariantCulture);
             gMonth.Text = now.ToString("MMM yyyy", CultureInfo.InvariantCulture);
+
+            sDate.Text = Persian.Digits(sd) + "/" + Persian.Digits(sm) + "/" + Persian.Digits(sy);
+            gDate.Text = now.Day.ToString(CultureInfo.InvariantCulture) + "/" + now.Month.ToString(CultureInfo.InvariantCulture) + "/" + now.Year.ToString(CultureInfo.InvariantCulture);
         }
 
         protected override void OpenSettingsCore()
