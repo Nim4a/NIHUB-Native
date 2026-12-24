@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -43,6 +45,7 @@ namespace NiHubNative
         Border card;
         StackPanel rowsPanel;
         TextBlock hdrTitle, emptyTxt, hostTxt;
+        Ellipse hdrDot;
         Window settingsWin;
         DispatcherTimer sampleTimer;
         readonly int[] sampleGate = new int[1];
@@ -57,8 +60,15 @@ namespace NiHubNative
 
         sealed class RowUi
         {
-            public Border Box, Fill;
-            public TextBlock Letter, Name, Val, Sub;
+            public Border Box, Fill, Chip;
+            public StackPanel RatePanel;
+            public TextBlock Letter, Name, Val, RdTxt, WrTxt;
+            public ScaleTransform FillScale;
+            public Polyline SparkLine;
+            public Polygon SparkArea;
+            public readonly double[] Hist = new double[24];
+            public int HistIdx;
+            public bool HasHist;
         }
 
         readonly Dictionary<string, RowUi> rows = new Dictionary<string, RowUi>(StringComparer.OrdinalIgnoreCase);
@@ -99,7 +109,8 @@ namespace NiHubNative
             DockPanel.SetDock(hostTxt, Dock.Right);
             head.Children.Add(hostTxt);
             var titleWrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            titleWrap.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = B_Emerald, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+            hdrDot = new Ellipse { Width = 7, Height = 7, Fill = B_Emerald, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+            titleWrap.Children.Add(hdrDot);
             hdrTitle = new TextBlock { Text = "فعالیت درایوها", FontFamily = Theme.Font, FontSize = 12, FontWeight = FontWeights.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
             titleWrap.Children.Add(hdrTitle);
             head.Children.Add(titleWrap);
@@ -213,23 +224,53 @@ namespace NiHubNative
             if (sig != rowsSig) RebuildRows(list, sig);
 
             double barW = Math.Max(120.0, dynamicWidth - 42.0);
+            double peakBusy = 0;
+            bool firstFill = rows.Count > 0 && rows.Values.All(r => !r.HasHist);
             foreach (DriveSnap d in list)
             {
                 RowUi r;
                 if (!rows.TryGetValue(d.Key, out r)) continue;
                 bool known = d.Busy >= 0;
                 int busy = known ? (int)Math.Round(d.Busy) : 0;
+                if (known && busy > peakBusy) peakBusy = busy;
+
                 r.Val.Text = known ? Persian.Digits(busy) + "٪" : "—";
-                r.Val.Foreground = known ? InkBrush() : MutedBrush();
-                r.Fill.Width = Math.Max(2, barW * busy / 100.0);
+                r.Val.Foreground = !known ? MutedBrush() : busy >= 85 ? B_Red : busy >= 60 ? B_Amber : InkBrush();
+
+                // animated fill: the bar is full-width and scaled on X (transform-only, no layout work);
+                // 220 ms strong ease-out keeps every 1 s refresh feeling alive without ever stuttering
+                r.Fill.Width = barW;
                 r.Fill.Background = busy >= 85 ? B_Red : busy >= 60 ? B_Amber : B_Sky;
+                double target = Math.Max(0.012, busy / 100.0);
+                if (firstFill || !known)
+                {
+                    r.FillScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    r.FillScale.ScaleX = target;
+                }
+                else
+                {
+                    var anim = new DoubleAnimation(target, TimeSpan.FromMilliseconds(220))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                    };
+                    r.FillScale.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
+                }
+
+                // sparkline history + drawing
+                r.Hist[r.HistIdx] = known ? busy : 0;
+                r.HistIdx = (r.HistIdx + 1) % r.Hist.Length;
+                r.HasHist = true;
+                DrawSpark(r);
+
+                // read / write throughput (colored arrows, same language as the network card)
+                r.RatePanel.Visibility = ShowRw ? Visibility.Visible : Visibility.Collapsed;
                 if (ShowRw)
                 {
-                    r.Sub.Visibility = Visibility.Visible;
-                    r.Sub.Text = "R " + FormatRate(d.RBps) + "   W " + FormatRate(d.WBps);
+                    r.RdTxt.Text = "↓ " + FormatRate(d.RBps);
+                    r.WrTxt.Text = "↑ " + FormatRate(d.WBps);
                 }
-                else r.Sub.Visibility = Visibility.Collapsed;
             }
+            hdrDot.Fill = peakBusy >= 85 ? B_Red : peakBusy >= 60 ? B_Amber : B_Emerald;
             emptyTxt.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             RecomputeHeight();
         }
@@ -239,16 +280,18 @@ namespace NiHubNative
             rowsSig = sig;
             rowsPanel.Children.Clear();
             rows.Clear();
+            double barW = Math.Max(120.0, dynamicWidth - 42.0);
             foreach (DriveSnap d in list)
             {
                 var box = new Border
                 {
-                    CornerRadius = new CornerRadius(9),
-                    Padding = new Thickness(9, 6, 9, 6),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(10, 7, 10, 7),
                     Margin = new Thickness(0, 0, 0, 6),
                     Tag = d.Key
                 };
                 var sp = new StackPanel();
+
                 // LTR grid inside the RTL card: col 0 = value pinned to the visual left edge, col 1 = the
                 // drive label stack hugging the visual right edge. (A DockPanel inside an RTL parent mirrors
                 // its fill child onto the docked one and overlapped the % with the drive letter.)
@@ -259,7 +302,7 @@ namespace NiHubNative
                 {
                     Text = "—",
                     FontFamily = Theme.Font,
-                    FontSize = 15,
+                    FontSize = 17,
                     FontWeight = FontWeights.Bold,
                     FlowDirection = FlowDirection.LeftToRight,
                     VerticalAlignment = VerticalAlignment.Center
@@ -269,6 +312,7 @@ namespace NiHubNative
 
                 var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, FlowDirection = FlowDirection.LeftToRight };
                 Grid.SetColumn(left, 1);
+
                 var letter = new TextBlock
                 {
                     Text = d.Key,
@@ -277,12 +321,20 @@ namespace NiHubNative
                     FontWeight = FontWeights.Bold,
                     FlowDirection = FlowDirection.LeftToRight
                 };
-                left.Children.Add(letter);
+                var chip = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = letter
+                };
+                left.Children.Add(chip);
                 var name = new TextBlock
                 {
                     Text = d.Name,
                     FontFamily = Theme.Font,
-                    FontSize = 10,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
                     Margin = new Thickness(6, 1, 0, 0),
                     FlowDirection = FlowDirection.LeftToRight,
                     TextTrimming = TextTrimming.CharacterEllipsis,
@@ -294,32 +346,97 @@ namespace NiHubNative
 
                 var track = new Border
                 {
-                    Height = 6,
-                    CornerRadius = new CornerRadius(3),
-                    Background = GadgetAssets.HexBrush("#64748b", 44),
-                    Margin = new Thickness(0, 4, 0, 0),
-                    FlowDirection = FlowDirection.LeftToRight
+                    Height = 8,
+                    CornerRadius = new CornerRadius(4),
+                    Background = GadgetAssets.HexBrush("#64748b", 50),
+                    Margin = new Thickness(0, 5, 0, 0),
+                    FlowDirection = FlowDirection.LeftToRight,
+                    ClipToBounds = true
                 };
-                var fill = new Border { Height = 6, Width = 2, HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(3), Background = B_Sky };
+                var fillScale = new ScaleTransform(1, 1);
+                var fill = new Border
+                {
+                    Height = 8,
+                    Width = barW,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    CornerRadius = new CornerRadius(4),
+                    Background = B_Sky,
+                    RenderTransformOrigin = new Point(0, 0.5),
+                    RenderTransform = fillScale
+                };
                 track.Child = fill;
                 sp.Children.Add(track);
 
-                var sub = new TextBlock
+                // bottom row: read/write rates (left) + 24-sample busy sparkline (right)
+                var bottom = new Grid { FlowDirection = FlowDirection.LeftToRight, Margin = new Thickness(0, 4, 0, 0) };
+                bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                bottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var rates = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, FlowDirection = FlowDirection.LeftToRight };
+                var rd = new TextBlock
                 {
-                    Text = "",
+                    Text = "↓ 0 B/s",
                     FontFamily = new FontFamily("Consolas"),
-                    FontSize = 10,
-                    Margin = new Thickness(0, 3, 0, 0),
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = B_Emerald,
                     FlowDirection = FlowDirection.LeftToRight,
-                    Visibility = Visibility.Collapsed
+                    Margin = new Thickness(0, 0, 10, 0)
                 };
-                sp.Children.Add(sub);
+                var wr = new TextBlock
+                {
+                    Text = "↑ 0 B/s",
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = B_Sky,
+                    FlowDirection = FlowDirection.LeftToRight
+                };
+                rates.Children.Add(rd);
+                rates.Children.Add(wr);
+                Grid.SetColumn(rates, 0);
+                bottom.Children.Add(rates);
+
+                var spark = new Canvas { Width = 66, Height = 16, ClipToBounds = true, FlowDirection = FlowDirection.LeftToRight, VerticalAlignment = VerticalAlignment.Center };
+                var sparkArea = new Polygon { Fill = GadgetAssets.HexBrush("#10b981", 42) };
+                var sparkLine = new Polyline { Stroke = B_Emerald, StrokeThickness = 1.4, StrokeLineJoin = PenLineJoin.Round };
+                spark.Children.Add(sparkArea);
+                spark.Children.Add(sparkLine);
+                Grid.SetColumn(spark, 1);
+                bottom.Children.Add(spark);
+                sp.Children.Add(bottom);
 
                 box.Child = sp;
                 rowsPanel.Children.Add(box);
-                rows[d.Key] = new RowUi { Box = box, Fill = fill, Letter = letter, Name = name, Val = val, Sub = sub };
+                rows[d.Key] = new RowUi
+                {
+                    Box = box, Fill = fill, FillScale = fillScale, Chip = chip,
+                    Letter = letter, Name = name, Val = val, RdTxt = rd, WrTxt = wr,
+                    RatePanel = rates, SparkLine = sparkLine, SparkArea = sparkArea
+                };
             }
             ApplyRowColors();
+        }
+
+        /// <summary>Draws the rolling 24-sample busy history as a tiny area+line sparkline.</summary>
+        static void DrawSpark(RowUi r)
+        {
+            const double w = 66, h = 16, pad = 1.5;
+            double peak = 15;
+            for (int i = 0; i < r.Hist.Length; i++) if (r.Hist[i] > peak) peak = r.Hist[i];
+            var pts = new PointCollection(r.Hist.Length);
+            var area = new PointCollection(r.Hist.Length + 2);
+            area.Add(new Point(0, h));
+            for (int i = 0; i < r.Hist.Length; i++)
+            {
+                double v = r.Hist[(r.HistIdx + i) % r.Hist.Length];
+                double x = i * (w / (r.Hist.Length - 1));
+                double y = h - pad - Math.Min(h - 2 * pad, v / peak * (h - 2 * pad));
+                pts.Add(new Point(x, y));
+                area.Add(new Point(x, y));
+            }
+            area.Add(new Point(w, h));
+            r.SparkLine.Points = pts;
+            r.SparkArea.Points = area;
         }
 
         static string FormatRate(double bps)
@@ -354,16 +471,17 @@ namespace NiHubNative
         void ApplyRowColors()
         {
             bool light = IsLight;
-            Brush subBg = light ? GadgetAssets.HexBrush("#ffffff", 215) : GadgetAssets.HexBrush("#1e2534");
+            Brush subBg = light ? GadgetAssets.HexBrush("#ffffff", 225) : GadgetAssets.HexBrush("#1e2534");
             Brush ink = InkBrush();
             Brush label = LabelBrush();
             Brush muted = MutedBrush();
+            Brush chipBg = light ? GadgetAssets.HexBrush("#0f172a", 20) : GadgetAssets.HexBrush("#ffffff", 26);
             foreach (RowUi r in rows.Values)
             {
                 r.Box.Background = subBg;
+                r.Chip.Background = chipBg;
                 r.Letter.Foreground = ink;
-                r.Name.Foreground = muted;
-                r.Sub.Foreground = muted;
+                r.Name.Foreground = label;
                 if (r.Val.Text == "—") r.Val.Foreground = muted;
                 else r.Val.Foreground = ink;
             }
