@@ -1185,20 +1185,36 @@ namespace NiHubNative
             card.Width = dynamicWidth;
             if (sparkCanvas != null) sparkCanvas.Width = InnerBarWidth;
 
-            card.Height = double.NaN;
-            // Changing a TextBlock's FontSize invalidates only that element; a cached ancestor Measure()
-            // then returns the stale DesiredSize without ever descending to the dirty text. Mark the whole
-            // subtree dirty so measuring here reflects the new typography immediately.
-            InvalidateMeasureTree(card);
-            card.Measure(new Size(dynamicWidth, double.PositiveInfinity));
-            double needed = Math.Max(64, Math.Ceiling(card.DesiredSize.Height) + 4);
+            // Measure in NATURAL units: once the widget scale (LayoutTransform, e.g. 74%) is active,
+            // card.DesiredSize is reported in scaled parent coordinates and the available width is
+            // scaled too, so measuring with the transform on computes a shrunken height and the card
+            // clips its bottom rows. Drop the transform for the measure, then restore it.
+            Transform savedTransform = card.LayoutTransform;
+            bool hadTransform = savedTransform != null && !savedTransform.Value.IsIdentity;
+            if (hadTransform) card.LayoutTransform = Transform.Identity;
+            double needed;
+            try
+            {
+                card.Width = dynamicWidth;
+                card.Height = double.NaN;
+                // Changing a TextBlock's FontSize invalidates only that element; a cached ancestor Measure()
+                // then returns the stale DesiredSize without ever descending to the dirty text. Mark the whole
+                // subtree dirty so measuring here reflects the new typography immediately.
+                InvalidateMeasureTree(card);
+                card.Measure(new Size(dynamicWidth, double.PositiveInfinity));
+                needed = Math.Max(64, Math.Ceiling(card.DesiredSize.Height) + 4);
+            }
+            finally
+            {
+                if (hadTransform) card.LayoutTransform = savedTransform;
+            }
             if (Math.Abs(needed - dynamicHeight) > 0.5)
             {
                 dynamicHeight = needed;
                 changed = true;
             }
             card.Height = dynamicHeight;
-            if (changed) ApplyScale();
+            ApplyScale();
             GadgetAssets.SetRoundClip(card, CardRad);
         }
 

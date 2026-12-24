@@ -595,6 +595,20 @@ namespace NiHubNative
                 if (prevVs == null) monOpts.Remove("vscale"); else monOpts["vscale"] = prevVs;
                 monW.ApplyValueTypography();
                 Check("monitor-value-scale-restore", Math.Abs(monW.CpuValueFontSize - 14.95) < 0.01);
+
+                // Regression: a scaled widget (LayoutTransform 74%) measuring in parent coords collapsed
+                // the card height and cut off the bottom rows (temperature card).
+                double baseDyn = monW.DynamicHeightForTest;
+                monW.SetScalePercent(74);
+                monW.RefreshForTest();
+                double dyn74 = monW.DynamicHeightForTest;
+                double h74 = monW.Height;
+                monW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                monW.UpdateLayout();
+                TraceStep("monitor scaled74 dyn " + baseDyn.ToString("0.0") + "->" + dyn74.ToString("0.0") + " H=" + h74.ToString("0.0") + " expected=" + Math.Round(dyn74 * 0.74).ToString("0.0"));
+                Check("monitor-scaled-height", Math.Abs(dyn74 - baseDyn) < 2.5 && Math.Abs(h74 - Math.Round(dyn74 * 0.74)) < 1.0);
+                monW.SetScalePercent(100);
+                monW.RefreshForTest();
             }
             bool asrSetOk = false;
             if (asr != null)
