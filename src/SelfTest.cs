@@ -196,7 +196,7 @@ namespace NiHubNative
             var finalStore = new NativeStore(testData);
             ClipboardHub.Initialize(finalStore);
             var widgets = NativeApp.CreateWidgets(finalStore);
-            Check("catalog-time", widgets.Length == 27 && widgets.Any(w => w.Id == "braunclock") && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi"));
+            Check("catalog-time", widgets.Length == 28 && widgets.Any(w => w.Id == "braunclock") && widgets.Any(w => w.Id == "analogclock") && widgets.Any(w => w.Id == "flipclock") && widgets.Any(w => w.Id == "cyberclock") && widgets.Any(w => w.Id == "dualcalendar") && widgets.Any(w => w.Id == "dock") && widgets.Any(w => w.Id == "niclip") && widgets.Any(w => w.Id == "All_CPU_Meter") && widgets.Any(w => w.Id == "shamsi") && widgets.Any(w => w.Id == "driveactivity"));
 
             var layoutStore = new NativeStore(Path.Combine(outputDirectory, "layout-" + Guid.NewGuid().ToString("N")));
             var layoutWidgets = NativeApp.CreateWidgets(layoutStore);
@@ -610,6 +610,25 @@ namespace NiHubNative
                 monW.SetScalePercent(100);
                 monW.RefreshForTest();
             }
+            var drvW = widgets.OfType<DrivesActivityWidget>().FirstOrDefault();
+            bool drvOk = false;
+            if (drvW != null)
+            {
+                drvW.SampleSyncForTest();
+                System.Threading.Thread.Sleep(350);
+                int n = drvW.SampleSyncForTest();
+                drvW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                drvW.UpdateLayout();
+                string busyC = drvW.BusyTextFor("C:");
+                Capture(drvW, Path.Combine(outputDirectory, "driveactivity-live.png"));
+                TraceStep("driveactivity rows=" + n + " C=" + busyC + " colors " + DrivesActivityWidget.BusyColorHex(30) + "/" + DrivesActivityWidget.BusyColorHex(70) + "/" + DrivesActivityWidget.BusyColorHex(95));
+                drvOk = n >= 1 && drvW.HasSettings && drvW.RowCount >= 1 && busyC != null && busyC.Contains("٪")
+                    && DrivesActivityWidget.BusyColorHex(30) == "#FF0EA5E9"
+                    && DrivesActivityWidget.BusyColorHex(70) == "#FFF59E0B"
+                    && DrivesActivityWidget.BusyColorHex(95) == "#FFEF4444"
+                    && File.Exists(Path.Combine(outputDirectory, "driveactivity.png"));
+            }
+            Check("driveactivity-widget", drvOk);
             bool asrSetOk = false;
             if (asr != null)
             {

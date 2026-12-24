@@ -178,7 +178,8 @@ namespace NiHubNative
                 new FlipClipWidget(source),
                 new RetroClipWidget(source),
                 new BraunClockWidget(source),
-                new DockWidget(source)
+                new DockWidget(source),
+                new DrivesActivityWidget(source)
             };
         }
 
