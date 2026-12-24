@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -893,6 +893,41 @@ namespace NiHubNative
         int IntervalSec { get { return GadgetAssets.OptInt(Opts, "interval", 1, 1, 5); } }
         string NetUnit { get { return GadgetAssets.Opt(Opts, "net_unit", "auto"); } }
         int CardRad { get { return GadgetAssets.OptInt(Opts, "rad", 14, 0, 22); } }
+        // value/reading typography scale (percent): the non-title texts (numbers, sub-labels, rates,
+        // temperatures) grow by this factor; titles and captions keep their size.
+        int ValueScalePct { get { return GadgetAssets.OptInt(Opts, "vscale", 130, 100, 160); } }
+        readonly List<TextBlock> valueTexts = new List<TextBlock>();
+        readonly List<double> valueBaseSizes = new List<double>();
+        const double MetricValBase = 11.5;
+        const double MetricSubBase = 9.5;
+        const double NetRateBase = 10.0;
+        const double TempValBase = 12.5;
+
+        void RegisterValueText(TextBlock tb, double baseSize)
+        {
+            if (tb == null) return;
+            valueTexts.Add(tb);
+            valueBaseSizes.Add(baseSize);
+        }
+
+        /// <summary>
+        /// Applies the value scale to every reading text, registers the scaled size as that
+        /// element's BaseFontSize (so the global widget font factor still stacks on top) and
+        /// re-fits the card height.
+        /// </summary>
+        internal void ApplyValueTypography()
+        {
+            double k = ValueScalePct / 100.0;
+            for (int i = 0; i < valueTexts.Count; i++)
+            {
+                TextBlock tb = valueTexts[i];
+                double fs = Math.Round(valueBaseSizes[i] * k, 2);
+                tb.FontSize = fs;
+                SetBaseFontSize(tb, fs);
+            }
+            ApplyGlobalFontScale();
+            RecomputeHeight();
+        }
 
         public MonitorWidget(NativeStore store) : base(store) { }
 
@@ -961,6 +996,9 @@ namespace NiHubNative
             tempCpuVal = TempCell("پردازنده", out tempCpuCap, tempRow);
             tempGpuVal = TempCell("گرافیک", out tempGpuCap, tempRow);
             tempBoardVal = TempCell("مادربرد", out tempBoardCap, tempRow);
+            RegisterValueText(tempCpuVal, TempValBase);
+            RegisterValueText(tempGpuVal, TempValBase);
+            RegisterValueText(tempBoardVal, TempValBase);
             // spread the three readings across the card: right cell hugs the right edge (RTL start),
             // middle centred, left cell hugs the left edge (aligned with the other cards' left numbers)
             ((FrameworkElement)tempRow.Children[1]).HorizontalAlignment = HorizontalAlignment.Center;
@@ -990,8 +1028,16 @@ namespace NiHubNative
             stack.Children.Add(netMod);
             stack.Children.Add(tempMod);
 
+            RegisterValueText(cpuVal, MetricValBase);
+            RegisterValueText(ramVal, MetricValBase);
+            RegisterValueText(ramSub, MetricSubBase);
+            RegisterValueText(gpuVal, MetricValBase);
+            RegisterValueText(netRxTxt, NetRateBase);
+            RegisterValueText(netTxTxt, NetRateBase);
+
             card.Child = stack;
             card.Loaded += delegate { RecomputeHeight(); };
+            ApplyValueTypography();
             ApplySkin();
             sampleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(IntervalSec) };
             sampleTimer.Tick += delegate { if (IsVisible) SampleAsync(); };
@@ -1011,7 +1057,7 @@ namespace NiHubNative
             // one horizontal line per cell: caption then the bold number, all cells share the row
             var cell = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
             var cap = new TextBlock { Text = caption, FontFamily = Theme.Font, FontSize = 9.5, Foreground = GadgetAssets.HexBrush("#94a3b8"), VerticalAlignment = VerticalAlignment.Center };
-            var val = new TextBlock { Text = "—", FontFamily = Theme.Font, FontSize = 12.5, FontWeight = FontWeights.Bold, FlowDirection = FlowDirection.LeftToRight, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0) };
+            var val = new TextBlock { Text = "—", FontFamily = Theme.Font, FontSize = TempValBase, FontWeight = FontWeights.Bold, FlowDirection = FlowDirection.LeftToRight, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0) };
             cell.Children.Add(cap);
             cell.Children.Add(val);
             host.Children.Add(cell);
@@ -1121,6 +1167,14 @@ namespace NiHubNative
             RecomputeHeight();
         }
 
+        static void InvalidateMeasureTree(DependencyObject node)
+        {
+            UIElement el = node as UIElement;
+            if (el != null) el.InvalidateMeasure();
+            int n = VisualTreeHelper.GetChildrenCount(node);
+            for (int i = 0; i < n; i++) InvalidateMeasureTree(VisualTreeHelper.GetChild(node, i));
+        }
+
         public void RecomputeHeight()
         {
             if (card == null) return;
@@ -1132,6 +1186,10 @@ namespace NiHubNative
             if (sparkCanvas != null) sparkCanvas.Width = InnerBarWidth;
 
             card.Height = double.NaN;
+            // Changing a TextBlock's FontSize invalidates only that element; a cached ancestor Measure()
+            // then returns the stale DesiredSize without ever descending to the dirty text. Mark the whole
+            // subtree dirty so measuring here reflects the new typography immediately.
+            InvalidateMeasureTree(card);
             card.Measure(new Size(dynamicWidth, double.PositiveInfinity));
             double needed = Math.Max(64, Math.Ceiling(card.DesiredSize.Height) + 4);
             if (Math.Abs(needed - dynamicHeight) > 0.5)
@@ -1150,6 +1208,14 @@ namespace NiHubNative
         }
 
         internal Border TempCardElement { get { return tempMod; } }
+        internal double CpuValueFontSize { get { return cpuVal != null ? cpuVal.FontSize : 0; } }
+        internal double CardDesiredHeight { get { return card != null ? card.DesiredSize.Height : 0; } }
+        internal double CpuValueHeightForTest { get { return cpuVal != null ? cpuVal.ActualHeight : 0; } }
+        internal double CardActualHeightForTest { get { return card != null ? card.ActualHeight : 0; } }
+        internal double DynamicHeightForTest { get { return dynamicHeight; } }
+        internal double TitleFontSize { get { return hdrTitle != null ? hdrTitle.FontSize : 0; } }
+        internal double TempValueFontSize { get { return tempCpuVal != null ? tempCpuVal.FontSize : 0; } }
+        internal void SetValueScaleForTest(int pct) { Opts["vscale"] = pct.ToString(CultureInfo.InvariantCulture); ApplyValueTypography(); }
         internal Border RamCardElement { get { return ramMod; } }
         internal Border NetCardElement { get { return netMod; } }
         internal void SetTempForTest(int idx, double c) { if (idx == 1) ApplyTempText(tempGpuVal, true, c, TempLimitGpu); else if (idx == 2) ApplyTempText(tempBoardVal, true, c, TempLimitBoard); else ApplyTempText(tempCpuVal, true, c, TempLimitCpu); }
@@ -1352,6 +1418,7 @@ namespace NiHubNative
                 root.Children.Add(sInt);
 
                 var sVis = GadgetAssets.SettingsSection("ظاهر");
+                sVis.Children.Add(GadgetAssets.SettingsSlider("اندازهٔ نوشته‌های مقادیر", 100, 160, ValueScalePct, "٪", delegate(int v) { Opts["vscale"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplyValueTypography(); }));
                 sVis.Children.Add(GadgetAssets.SettingsSlider("گردی گوشه", 0, 22, CardRad, "px", delegate(int v) { Opts["rad"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
                 sVis.Children.Add(GadgetAssets.SettingsSlider("شفافیت پس‌زمینه", 60, 255, GadgetAssets.OptInt(Opts, "opacity", 245, 60, 255), "", delegate(int v) { Opts["opacity"] = v.ToString(CultureInfo.InvariantCulture); ScheduleSave(); ApplySkin(); }));
                 root.Children.Add(sVis);

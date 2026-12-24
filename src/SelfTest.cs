@@ -568,6 +568,34 @@ namespace NiHubNative
                 monOpts["mod_temp"] = prevTemp;
                 monW.RefreshForTest();
             }
+            bool monValueScaleOk = false;
+            if (monW != null)
+            {
+                var monOpts = finalStore.Data.OptionsFor("monitor");
+                string prevVs = monOpts.ContainsKey("vscale") ? monOpts["vscale"] : null;
+                monOpts["vscale"] = "100";
+                monW.SetValueScaleForTest(100);
+                monW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                monW.UpdateLayout();
+                double smallCpu = monW.CpuValueFontSize, smallTemp = monW.TempValueFontSize, titleFs = monW.TitleFontSize, smallH = monW.Height;
+                double smallCardH = monW.CardActualHeightForTest, smallValH = monW.CpuValueHeightForTest;
+                double smallDyn = monW.DynamicHeightForTest, smallDes = monW.CardDesiredHeight;
+                monOpts["vscale"] = "140";
+                monW.SetValueScaleForTest(140);
+                monW.Dispatcher.Invoke(DispatcherPriority.ApplicationIdle, new Action(delegate { }));
+                monW.UpdateLayout();
+                double bigCpu = monW.CpuValueFontSize, bigTemp = monW.TempValueFontSize, bigH = monW.Height;
+                double bigCardH = monW.CardActualHeightForTest, bigValH = monW.CpuValueHeightForTest;
+                Capture(monW, Path.Combine(outputDirectory, "monitor-values140.png"));
+                TraceStep("monitor values cpu " + smallCpu.ToString("0.0") + "->" + bigCpu.ToString("0.0") + " temp " + smallTemp.ToString("0.0") + "->" + bigTemp.ToString("0.0") + " title " + titleFs.ToString("0.0") + " h " + smallH.ToString("0.0") + "->" + bigH.ToString("0.0") + " dyn " + monW.DynamicHeightForTest.ToString("0.0") + " cardDesired " + monW.CardDesiredHeight.ToString("0.0") + " actual " + monW.ActualHeight.ToString("0.0") + " cardActual " + smallCardH.ToString("0.0") + "->" + bigCardH.ToString("0.0") + " valH " + smallValH.ToString("0.0") + "->" + bigValH.ToString("0.0") + " smallDyn " + smallDyn.ToString("0.0") + " smallDes " + smallDes.ToString("0.0"));
+                monValueScaleOk = Math.Abs(smallCpu - 11.5) < 0.01 && Math.Abs(bigCpu - 16.1) < 0.01
+                    && Math.Abs(smallTemp - 12.5) < 0.01 && Math.Abs(bigTemp - 17.5) < 0.01
+                    && Math.Abs(titleFs - 12.0) < 0.01 && bigH > smallH + 4;
+                Check("monitor-value-scale", monValueScaleOk);
+                if (prevVs == null) monOpts.Remove("vscale"); else monOpts["vscale"] = prevVs;
+                monW.ApplyValueTypography();
+                Check("monitor-value-scale-restore", Math.Abs(monW.CpuValueFontSize - 14.95) < 0.01);
+            }
             bool asrSetOk = false;
             if (asr != null)
             {

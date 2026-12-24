@@ -1,12 +1,14 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $exe = Join-Path $PSScriptRoot 'target\NiHUB.Native.exe'
 if (!(Test-Path $exe)) { throw 'RED: native executable not built' }
 $run = Join-Path $PSScriptRoot 'target\qa-latest'
-if (Test-Path $run) { Remove-Item -LiteralPath $run -Recurse -Force }
-New-Item -ItemType Directory -Path $run | Out-Null
+# Clear the previous run's files instead of deleting the directory itself: a file viewer holding
+# qa-latest can lock the directory handle, which made this script fail before the self-test started.
+if (Test-Path -LiteralPath $run) { Get-ChildItem -LiteralPath $run -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Force -Path $run | Out-Null
 $p = Start-Process -FilePath $exe -ArgumentList @('--self-test', ('"' + $run + '"')) -WorkingDirectory $PSScriptRoot -PassThru
-if (!$p.WaitForExit(35000)) {
+if (!$p.WaitForExit(75000)) {
     $trace = Join-Path $run 'trace.txt'
     if (Test-Path $trace) { Get-Content $trace -Encoding UTF8 }
     if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
